@@ -307,9 +307,21 @@ browser session the agent controls.
 ```heex
 <%!-- settings page --%>
 <.live_component module={TrackExperiment.Web.ExperimentsCard} id="experiments-card" />
+<%!-- or under the host's own section heading: show_title={false} --%>
 <%!-- strategy version page --%>
-<.live_component module={TrackExperiment.Web.VersionExperiments} id="version-experiments" version_id={@version.id} />
+<.live_component module={TrackExperiment.Web.VersionExperiments} id="version-experiments" version_id={@version.id} class="mb-3" />
 ```
+
+The embeds never break the host page:
+
+- If experiments can't be read, they show a muted "unavailable" note.
+- They re-read their data at most every 30 seconds.
+- The version badge takes no space when the version is in no
+  experiment; `class` applies only when it has badges.
+
+Snapshots taken at the same moment (two tabs, or a tab and the cron
+job) are serialised on the experiment row. The later one returns
+`{:error, :snapshot_in_progress}`, so only one readout is stored.
 
 The pages use the workspace's Dark Pool classes: `font-data`, the
 daisyUI tokens, and square, bordered surfaces. Snapshots and previews
