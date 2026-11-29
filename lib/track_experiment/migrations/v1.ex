@@ -1,7 +1,8 @@
 defmodule TrackExperiment.Migrations.V1 do
   @moduledoc """
-  Initial tables. Every table is prefixed `experiment` so it can't
-  collide with a host app's own tables.
+  Initial tables: `experiments` plus `experiment_*` companions. None of
+  the workspace apps has an `experiments` table today; a future host that
+  does would need this table renamed before installing.
 
   `experiment_arms.strategy_version_id` and
   `experiment_candidates.strategy_version_id` are plain `binary_id`

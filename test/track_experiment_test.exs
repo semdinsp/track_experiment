@@ -3,7 +3,9 @@ defmodule TrackExperimentTest do
 
   alias TrackExperiment.Schemas.Experiment
 
-  @opts [outcomes: TrackExperiment.FakeOutcomes]
+  # Test sessions are dated from 2026-11-30, so pin the window's end
+  # instead of the default "yesterday in the session timezone".
+  @opts [outcomes: TrackExperiment.FakeOutcomes, until: ~D[2030-01-01]]
 
   defp day(n), do: Date.add(~D[2026-11-30], n)
 
@@ -141,8 +143,11 @@ defmodule TrackExperimentTest do
     test "arms can't be added or removed after start" do
       {exp, _, _} = draft()
       {:ok, exp} = TrackExperiment.start(exp)
-      assert {:error, :locked} = TrackExperiment.add_arm(exp, %{label: "C", role: "treatment"})
-      assert {:error, :locked} = TrackExperiment.remove_arm(exp, hd(exp.arms))
+
+      assert {:error, {:bad_status, "running"}} =
+               TrackExperiment.add_arm(exp, %{label: "C", role: "treatment"})
+
+      assert {:error, {:bad_status, "running"}} = TrackExperiment.remove_arm(exp, hd(exp.arms))
     end
 
     test "amendments are recorded as events without changing the record" do
@@ -175,10 +180,10 @@ defmodule TrackExperimentTest do
       assert {:error, :arm_without_version} = TrackExperiment.start(exp)
     end
 
-    test "defaults compare_from to today" do
+    test "defaults compare_from to the next session date, so start-day runs never count" do
       {exp, _, _} = draft(%{compare_from: nil})
       {:ok, exp} = TrackExperiment.start(exp, today: ~D[2026-12-01])
-      assert exp.compare_from == ~D[2026-12-01]
+      assert exp.compare_from == ~D[2026-12-02]
     end
 
     test "screens can start without arms" do
@@ -264,12 +269,10 @@ defmodule TrackExperimentTest do
 
       {:ok, exp2} = TrackExperiment.start(exp2)
 
-      Process.put(:fake_version_states, %{a => %{active?: true}, b => %{retired?: true}})
+      put_version_states(%{a => %{active?: true}, b => %{retired?: true}})
 
       {:ok, snap} =
         TrackExperiment.snapshot(exp1, @opts ++ [adapter_opts: %{runs: series(a, 0.1, 4)}])
-
-      Process.delete(:fake_version_states)
 
       codes = Enum.map(snap.report["health"], &{&1["code"], &1["arm"]})
       assert {"arm_inactive", "B"} in codes

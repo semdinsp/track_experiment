@@ -27,4 +27,9 @@ defmodule TrackExperiment.DataCase do
   end
 
   def uuid, do: Ecto.UUID.generate()
+
+  # Each test runs in its own process, so the key dies with the test even
+  # when an assertion fails before any cleanup.
+  @doc "Make FakeOutcomes report `states` for the rest of this test."
+  def put_version_states(states), do: Process.put(:fake_version_states, states)
 end

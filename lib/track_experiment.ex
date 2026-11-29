@@ -22,7 +22,7 @@ defmodule TrackExperiment do
           kind: "paired_ab",
           hypothesis: "...",
           compare_from: ~D[2026-11-30],
-          analysis_spec: %{metric: "r", min_sessions: 10, level: :p90},
+          analysis_spec: %{metric: "r", min_sessions: 10, decision_looks: [10, 20]},
           arms: [
             %{label: "A", role: "control", strategy_version_id: a},
             %{label: "B", role: "treatment", control: "A", strategy_version_id: b}
@@ -34,8 +34,23 @@ defmodule TrackExperiment do
       {:ok, exp} = TrackExperiment.propose_conclusion(exp, %{outcome: "dropped", conclusion: "..."}, actor: "claude")
       {:ok, exp} = TrackExperiment.conclude(exp, %{outcome: "dropped", conclusion: "...", learning: "..."}, actor: "user")
 
-  Concluding is the user's call: wire `conclude/3` to the UI and give
-  agents/MCP only `propose_conclusion/3`.
+  ## Trust boundary
+
+  Concluding is the user's call, and the library can't tell an agent
+  from a person — `:actor` is whatever the caller passes. Host apps must:
+
+    * expose `conclude/3`, `abort/3` and `import_experiment/2` only to
+      the signed-in user's UI, never as MCP tools;
+    * give agents `propose_conclusion/3` for the end of a test;
+    * set `:actor` from the authenticated session, never from tool input.
+
+  ## Concurrency
+
+  Every status change re-reads the row under `SELECT … FOR UPDATE` and
+  checks the **database** status, not the struct the caller holds. A
+  stale struct (an open LiveView, a long snapshot, an agent session) gets
+  `{:error, {:bad_status, current}}` instead of overwriting a newer
+  decision.
 
   ## Protection
 
@@ -48,10 +63,12 @@ defmodule TrackExperiment do
   import Ecto.Query
 
   alias Ecto.Multi
-  alias TrackExperiment.{Analysis, Health}
+  alias TrackExperiment.{Analysis, Health, Sessions}
   alias TrackExperiment.Schemas.{Arm, Candidate, Event, Experiment, Snapshot, Tag}
 
   @preloads [:arms, :tags, :candidates]
+  @default_list_limit 500
+  @state_keys [:name, :stage, :active?, :retired?, :deleted?]
 
   # ── config ─────────────────────────────────────────────────────────
 
@@ -73,7 +90,7 @@ defmodule TrackExperiment do
   @doc """
   Experiments, newest first. `filters`: `:status` (string or list),
   `:kind`, `:tag` (tag name), `:search` (title/slug/hypothesis, case
-  insensitive), `:limit`.
+  insensitive), `:limit` (default #{@default_list_limit}).
   """
   def list_experiments(filters \\ [], opts \\ []) do
     Experiment
@@ -82,10 +99,13 @@ defmodule TrackExperiment do
     |> filter_tag(filters[:tag])
     |> filter_search(filters[:search])
     |> order_by([e], desc: e.inserted_at)
-    |> limit_if(filters[:limit])
+    |> limit(^bounded_limit(filters[:limit]))
     |> preload([:tags, :arms])
     |> repo(opts).all()
   end
+
+  defp bounded_limit(n) when is_integer(n) and n > 0, do: min(n, @default_list_limit)
+  defp bounded_limit(_), do: @default_list_limit
 
   defp filter_status(q, nil), do: q
   defp filter_status(q, s) when is_list(s), do: where(q, [e], e.status in ^s)
@@ -124,9 +144,6 @@ defmodule TrackExperiment do
     )
   end
 
-  defp limit_if(q, nil), do: q
-  defp limit_if(q, n), do: limit(q, ^n)
-
   @doc "An experiment by id or slug, with arms, tags and candidates; `nil` if none."
   def get_experiment(id_or_slug, opts \\ []) do
     query =
@@ -149,7 +166,7 @@ defmodule TrackExperiment do
     Snapshot
     |> where([s], s.experiment_id == ^id)
     |> order_by([s], desc: s.computed_at)
-    |> limit_if(opts[:limit])
+    |> then(fn q -> if opts[:limit], do: limit(q, ^opts[:limit]), else: q end)
     |> repo(opts).all()
   end
 
@@ -177,16 +194,22 @@ defmodule TrackExperiment do
   @doc """
   Every arm the version is in, across experiments of any status:
   `[%{experiment: %Experiment{}, arm: %Arm{}}]`, newest experiment first.
-  For a "this version is in experiments …" badge.
+  For a "this version is in experiments …" badge. `[]` for a non-UUID.
   """
   def experiments_for_version(version_id, opts \\ []) do
-    from(a in Arm,
-      join: e in assoc(a, :experiment),
-      where: a.strategy_version_id == ^version_id,
-      order_by: [desc: e.inserted_at],
-      select: %{experiment: e, arm: a}
-    )
-    |> repo(opts).all()
+    case Ecto.UUID.cast(version_id) do
+      {:ok, vid} ->
+        from(a in Arm,
+          join: e in assoc(a, :experiment),
+          where: a.strategy_version_id == ^vid,
+          order_by: [desc: e.inserted_at],
+          select: %{experiment: e, arm: a}
+        )
+        |> repo(opts).all()
+
+      :error ->
+        []
+    end
   end
 
   @doc """
@@ -204,13 +227,19 @@ defmodule TrackExperiment do
     |> MapSet.new()
   end
 
-  @doc "Whether `version_id` is in `protected_version_ids/1`."
+  @doc "Whether `version_id` is in `protected_version_ids/1`. `false` for a non-UUID."
   def protected?(version_id, opts \\ []) do
-    from(a in Arm,
-      join: e in assoc(a, :experiment),
-      where: e.status in ^Experiment.active_statuses() and a.strategy_version_id == ^version_id
-    )
-    |> repo(opts).exists?()
+    case Ecto.UUID.cast(version_id) do
+      {:ok, vid} ->
+        from(a in Arm,
+          join: e in assoc(a, :experiment),
+          where: e.status in ^Experiment.active_statuses() and a.strategy_version_id == ^vid
+        )
+        |> repo(opts).exists?()
+
+      :error ->
+        false
+    end
   end
 
   @doc "Concluded experiments that recorded a `learning`, newest first."
@@ -233,8 +262,9 @@ defmodule TrackExperiment do
 
   @doc """
   Create a draft. `attrs` may include `:arms` (list of arm attrs) and
-  `:tags` (list of names). An arm may name its control by label with
-  `:control` (or `"control"`) instead of `:control_arm_id`.
+  `:tags` (list of names). A treatment names its control by label with
+  `:control` (or `"control"`); the label must be an arm of role
+  `control` in the same list.
   """
   def create_experiment(attrs, opts \\ []) do
     attrs = normalize(attrs)
@@ -244,7 +274,7 @@ defmodule TrackExperiment do
     Multi.new()
     |> Multi.insert(:experiment, Experiment.create_changeset(attrs))
     |> insert_arms(arms)
-    |> put_tags_step(tags, opts)
+    |> put_tags_step(tags)
     |> event_step("created", opts)
     |> transact(opts)
   end
@@ -253,7 +283,7 @@ defmodule TrackExperiment do
   Record a past experiment as it was: any status (usually `concluded`),
   outcome, dates and arms, marked `imported: true`. Skips the lifecycle
   and the lock. Results are stored as text unless snapshots are taken
-  afterwards.
+  afterwards. User-only (see the trust boundary above).
   """
   def import_experiment(attrs, opts \\ []) do
     attrs = normalize(attrs)
@@ -263,7 +293,7 @@ defmodule TrackExperiment do
     Multi.new()
     |> Multi.insert(:experiment, Experiment.import_changeset(attrs))
     |> insert_arms(arms)
-    |> put_tags_step(tags, opts)
+    |> put_tags_step(tags)
     |> event_step("imported", opts, Map.get(attrs, "source_ref"))
     |> transact(opts)
   end
@@ -271,53 +301,58 @@ defmodule TrackExperiment do
   @doc """
   Edit an experiment. Drafts accept every field; once started the
   pre-registered fields (`Experiment.locked_fields/0`) are rejected —
-  record an amendment with `amend/3`, or start a linked experiment.
+  record an amendment with `amend/3`, or start a linked experiment. The
+  lock is judged on the row's current status, so an edit form opened on
+  a draft can't rewrite an experiment that has since started.
   """
   def update_experiment(%Experiment{} = exp, attrs, opts \\ []) do
     attrs = normalize(attrs)
     {tags, attrs} = Map.pop(attrs, "tags")
 
-    Multi.new()
-    |> Multi.update(:experiment, Experiment.update_changeset(exp, attrs))
-    |> then(fn m -> if tags, do: put_tags_step(m, tags, opts), else: m end)
+    exp
+    |> guarded(:any, opts, fn fresh -> {:ok, Experiment.update_changeset(fresh, attrs), nil} end)
+    |> then(fn m -> if tags, do: put_tags_step(m, tags), else: m end)
     |> transact(opts)
   end
 
   @doc "Add an arm to a draft."
-  def add_arm(exp, attrs, opts \\ [])
-
-  def add_arm(%Experiment{status: "draft"} = exp, attrs, opts) do
+  def add_arm(%Experiment{} = exp, attrs, opts \\ []) do
     attrs = normalize(attrs)
-    arms = repo(opts).preload(exp, :arms, force: true).arms
 
-    with {:ok, attrs} <- resolve_control_label(attrs, arms) do
-      %Arm{experiment_id: exp.id}
-      |> Arm.changeset(Map.put_new(attrs, "position", length(arms)))
-      |> validate_control_in_experiment(arms)
-      |> repo(opts).insert()
-    end
+    Multi.new()
+    |> Multi.run(:fresh, fn repo, _ -> lock_status(repo, exp.id, ["draft"]) end)
+    |> Multi.run(:arm, fn repo, %{fresh: fresh} ->
+      arms = repo.preload(fresh, :arms, force: true).arms
+
+      with {:ok, attrs} <- resolve_control_label(attrs, arms) do
+        %Arm{experiment_id: fresh.id}
+        |> Arm.changeset(Map.put_new(attrs, "position", length(arms)))
+        |> validate_control_in_experiment(arms)
+        |> repo.insert()
+      end
+    end)
+    |> repo(opts).transaction()
+    |> unwrap(:arm)
   end
-
-  def add_arm(%Experiment{}, _attrs, _opts), do: {:error, :locked}
 
   @doc "Remove an arm from a draft."
-  def remove_arm(exp, arm, opts \\ [])
-
-  def remove_arm(
-        %Experiment{status: "draft", id: exp_id},
-        %Arm{experiment_id: exp_id} = arm,
-        opts
-      ) do
-    repo(opts).delete(arm)
+  def remove_arm(%Experiment{id: exp_id} = exp, %Arm{experiment_id: arm_exp} = arm, opts \\ []) do
+    if arm_exp != exp_id do
+      {:error, :wrong_experiment}
+    else
+      Multi.new()
+      |> Multi.run(:fresh, fn repo, _ -> lock_status(repo, exp.id, ["draft"]) end)
+      |> Multi.delete(:arm, arm)
+      |> repo(opts).transaction()
+      |> unwrap(:arm)
+    end
   end
-
-  def remove_arm(%Experiment{}, %Arm{}, _opts), do: {:error, :locked}
 
   @doc "Replace the experiment's tags with `names` (created as needed)."
   def put_tags(%Experiment{} = exp, names, opts \\ []) do
     Multi.new()
     |> Multi.put(:experiment, exp)
-    |> put_tags_step(names, opts)
+    |> put_tags_step(names)
     |> transact(opts)
   end
 
@@ -330,34 +365,38 @@ defmodule TrackExperiment do
 
   @doc """
   Start a draft: checks it is judgeable, sets `started_at` and (if
-  unset) `compare_from` to today (UTC), and locks the pre-registration.
-  `opts`: `:actor`, `:today` (a `Date`, for tests).
+  unset) `compare_from` to the **next** session date in the spec's
+  timezone — the start day's earlier runs never count — and locks the
+  pre-registration. `opts`: `:actor`, `:today` (a `Date` in the session
+  timezone, for tests).
   """
-  def start(exp, opts \\ [])
+  def start(%Experiment{} = exp, opts \\ []) do
+    exp
+    |> guarded(["draft"], opts, fn fresh ->
+      fresh = repo(opts).preload(fresh, :arms, force: true)
 
-  def start(%Experiment{status: "draft"} = exp, opts) do
-    exp = repo(opts).preload(exp, :arms, force: true)
+      with :ok <- startable?(fresh) do
+        compare_from =
+          fresh.compare_from || Date.add(local_today(fresh.analysis_spec, opts), 1)
 
-    with :ok <- startable?(exp) do
-      today = Keyword.get(opts, :today, Date.utc_today())
+        cs =
+          Experiment.status_changeset(fresh, %{
+            status: "running",
+            started_at: now(),
+            compare_from: compare_from
+          })
 
-      changes = %{
-        status: "running",
-        started_at: now(),
-        compare_from: exp.compare_from || today
-      }
-
-      exp
-      |> transition(changes, "started", opts, "compare from #{changes.compare_from}")
-    end
+        {:ok, cs, {"started", "compare from #{compare_from}", %{}}}
+      end
+    end)
+    |> transact(opts)
   end
-
-  def start(%Experiment{status: s}, _opts), do: {:error, {:bad_status, s}}
 
   defp startable?(%Experiment{kind: kind}) when kind in ~w(screen observational), do: :ok
 
   defp startable?(%Experiment{arms: arms}) do
     roles = Enum.map(arms, & &1.role)
+    treatments = Enum.filter(arms, &(&1.role == "treatment"))
 
     cond do
       "treatment" not in roles ->
@@ -369,10 +408,19 @@ defmodule TrackExperiment do
       Enum.any?(arms, &(&1.role in ~w(control treatment) and is_nil(&1.strategy_version_id))) ->
         {:error, :arm_without_version}
 
+      bad = Enum.find(treatments, &(not resolvable_control?(&1, arms))) ->
+        {:error, {:no_control_for, bad.label}}
+
       true ->
         :ok
     end
   end
+
+  defp resolvable_control?(%Arm{control_arm_id: nil}, arms),
+    do: Enum.count(arms, &(&1.role == "control")) == 1
+
+  defp resolvable_control?(%Arm{control_arm_id: id}, arms),
+    do: Enum.any?(arms, &(&1.id == id and &1.role == "control"))
 
   @doc """
   Record something about a started experiment without editing its
@@ -389,130 +437,198 @@ defmodule TrackExperiment do
 
   @doc """
   An agent's proposed conclusion, for the user to accept in the UI. Does
-  not change status. `attrs`: `:outcome`, `:conclusion`.
+  not change status; a newer proposal replaces an older one. `attrs`:
+  `:outcome`, `:conclusion`.
   """
-  def propose_conclusion(exp, attrs, opts \\ [])
-
-  def propose_conclusion(%Experiment{status: s} = exp, attrs, opts)
-      when s in ["running", "ready"] do
+  def propose_conclusion(%Experiment{} = exp, attrs, opts \\ []) do
     attrs = normalize(attrs)
 
     exp
-    |> Experiment.status_changeset(%{
-      proposed_outcome: attrs["outcome"],
-      proposed_conclusion: attrs["conclusion"],
-      proposed_by: opts[:actor],
-      proposed_at: now()
-    })
-    |> Ecto.Changeset.validate_required([:proposed_outcome])
-    |> update_with_event("proposed", opts, attrs["conclusion"], %{outcome: attrs["outcome"]})
-  end
+    |> guarded(["running", "ready"], opts, fn fresh ->
+      cs =
+        fresh
+        |> Experiment.status_changeset(%{
+          proposed_outcome: attrs["outcome"],
+          proposed_conclusion: attrs["conclusion"],
+          proposed_by: opts[:actor],
+          proposed_at: now()
+        })
+        |> Ecto.Changeset.validate_required([:proposed_outcome])
 
-  def propose_conclusion(%Experiment{status: s}, _attrs, _opts), do: {:error, {:bad_status, s}}
+      {:ok, cs, {"proposed", attrs["conclusion"], %{outcome: attrs["outcome"]}}}
+    end)
+    |> transact(opts)
+  end
 
   @doc """
   End an experiment with the user's decision. `attrs`: `:outcome`
   (`adopted | dropped | no_difference | inconclusive`), `:conclusion`,
-  `:learning` (the lasting rule, e.g. "no regime gating").
+  `:learning` (the lasting rule, e.g. "no regime gating"). Clears any
+  pending proposal; the `concluded` event records whether the user
+  accepted or overrode it.
   """
-  def conclude(exp, attrs, opts \\ [])
-
-  def conclude(%Experiment{status: s} = exp, attrs, opts) when s in ["running", "ready"] do
+  def conclude(%Experiment{} = exp, attrs, opts \\ []) do
     attrs = normalize(attrs)
 
     exp
-    |> Experiment.status_changeset(%{
-      status: "concluded",
-      concluded_at: now(),
-      concluded_by: opts[:actor],
-      outcome: attrs["outcome"],
-      conclusion: attrs["conclusion"],
-      learning: attrs["learning"]
-    })
-    |> update_with_event("concluded", opts, attrs["conclusion"], %{outcome: attrs["outcome"]})
-  end
+    |> guarded(["running", "ready"], opts, fn fresh ->
+      cs =
+        Experiment.status_changeset(
+          fresh,
+          Map.merge(clear_proposal(), %{
+            status: "concluded",
+            concluded_at: now(),
+            concluded_by: opts[:actor],
+            outcome: attrs["outcome"],
+            conclusion: attrs["conclusion"],
+            learning: attrs["learning"]
+          })
+        )
 
-  def conclude(%Experiment{status: s}, _attrs, _opts), do: {:error, {:bad_status, s}}
+      data = %{
+        outcome: attrs["outcome"],
+        proposed_outcome: fresh.proposed_outcome,
+        accepted_proposal:
+          if(fresh.proposed_outcome, do: fresh.proposed_outcome == attrs["outcome"])
+      }
+
+      {:ok, cs, {"concluded", attrs["conclusion"], data}}
+    end)
+    |> transact(opts)
+  end
 
   @doc "Abandon an experiment (broken arms, bad data). Releases protection."
-  def abort(exp, reason, opts \\ [])
-
-  def abort(%Experiment{status: s} = exp, reason, opts) when s in ["draft", "running", "ready"] do
+  def abort(%Experiment{} = exp, reason, opts \\ []) do
     exp
-    |> Experiment.status_changeset(%{
-      status: "aborted",
-      concluded_at: now(),
-      concluded_by: opts[:actor],
-      conclusion: reason
-    })
-    |> update_with_event("aborted", opts, reason, %{})
+    |> guarded(["draft", "running", "ready"], opts, fn fresh ->
+      cs =
+        Experiment.status_changeset(
+          fresh,
+          Map.merge(clear_proposal(), %{
+            status: "aborted",
+            concluded_at: now(),
+            concluded_by: opts[:actor],
+            conclusion: reason
+          })
+        )
+
+      {:ok, cs, {"aborted", reason, %{}}}
+    end)
+    |> transact(opts)
   end
 
-  def abort(%Experiment{status: s}, _reason, _opts), do: {:error, {:bad_status, s}}
+  defp clear_proposal,
+    do: %{proposed_outcome: nil, proposed_conclusion: nil, proposed_by: nil, proposed_at: nil}
 
   # ── readouts ───────────────────────────────────────────────────────
 
   @doc """
-  Compute the readout now without storing it: `{:ok, report}`.
-  `opts`: `:until` (`Date`), `:adapter_opts` (map), `:outcomes`, `:repo`.
+  Compute the readout now without storing it: `{:ok, report}`. Works in
+  any status. Uses the experiment as stored, not the caller's struct.
+  `opts`: `:until` (`Date`; default the last completed session in the
+  spec's timezone), `:today`, `:adapter_opts` (map), `:outcomes`, `:repo`.
   """
-  def preview(%Experiment{} = exp, opts \\ []) do
-    exp = repo(opts).preload(exp, [:arms, :candidates], force: true)
-    {:ok, build_report(exp, opts)}
+  def preview(%Experiment{id: id}, opts \\ []) do
+    exp = reload(id, opts)
+    build_report(exp, opts)
   end
 
   @doc """
-  Compute and store a snapshot. The first snapshot that meets the
-  decision rule's floors moves a `running` experiment to `ready`.
-  Returns `{:ok, %Snapshot{}}` with the report as stored (string keys).
-  """
-  def snapshot(%Experiment{} = exp, opts \\ []) do
-    exp = repo(opts).preload(exp, [:arms, :candidates], force: true)
-    report = build_report(exp, opts)
-    stored = json_roundtrip(report)
+  Compute and store a snapshot of a running or ready experiment. The
+  readout uses the experiment as stored (spec, `compare_from`, arms), not
+  the caller's struct. The first snapshot that meets the decision floors
+  moves a `running` experiment to `ready`. Concluded and aborted
+  experiments keep the snapshot their decision was made on: they return
+  `{:error, {:bad_status, s}}` — use `preview/2` to look again.
 
-    Multi.new()
-    |> Multi.insert(
-      :snapshot,
-      Snapshot.changeset(%{
-        experiment_id: exp.id,
-        computed_at: now(),
-        ready: report.ready,
-        sessions: report.sessions,
-        report: stored
-      })
-    )
-    |> maybe_mark_ready(exp, report, opts)
-    |> maybe_health_event(exp, report, opts)
-    |> repo(opts).transaction()
-    |> case do
-      {:ok, %{snapshot: snap}} -> {:ok, %{snap | report: stored}}
-      {:error, _step, reason, _} -> {:error, reason}
+  `opts` as `preview/2`. Returns `{:ok, %Snapshot{}}` with the report as
+  stored (string keys).
+  """
+  def snapshot(%Experiment{id: id}, opts \\ []) do
+    exp = reload(id, opts)
+
+    with :ok <- status_in(exp, ["running", "ready"]),
+         {:ok, report} <- build_report(exp, opts),
+         {:ok, stored} <- encode_report(report) do
+      Multi.new()
+      |> Multi.run(:fresh, fn repo, _ -> lock_status(repo, id, ["running", "ready"]) end)
+      |> Multi.insert(
+        :snapshot,
+        Snapshot.changeset(%{
+          experiment_id: id,
+          computed_at: now(),
+          ready: report.ready,
+          sessions: report.sessions,
+          report: stored
+        })
+      )
+      |> Multi.run(:ready, fn repo, %{fresh: fresh} ->
+        maybe_mark_ready(repo, fresh, report, opts)
+      end)
+      |> maybe_health_event(exp, report, opts)
+      |> repo(opts).transaction()
+      |> case do
+        {:ok, %{snapshot: snap}} -> {:ok, %{snap | report: stored}}
+        {:error, _step, reason, _} -> {:error, reason}
+      end
     end
+  end
+
+  defp status_in(%Experiment{status: s}, allowed) do
+    if s in allowed, do: :ok, else: {:error, {:bad_status, s}}
   end
 
   defp build_report(%Experiment{} = exp, opts) do
     adapter = outcomes(opts)
     spec = exp.analysis_spec
+    until = Keyword.get_lazy(opts, :until, fn -> Date.add(local_today(spec, opts), -1) end)
 
     version_ids =
-      exp.arms |> Enum.map(& &1.strategy_version_id) |> Enum.reject(&is_nil/1) |> Enum.uniq()
+      exp.arms
+      |> Enum.map(& &1.strategy_version_id)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.map(&Sessions.normalize_id/1)
+      |> Enum.uniq()
 
     adapter_opts =
-      Map.merge(spec.adapter_opts || %{}, Map.new(Keyword.get(opts, :adapter_opts, %{})))
+      (spec.adapter_opts || %{})
+      |> Map.merge(stringify(Keyword.get(opts, :adapter_opts, %{})))
+      |> Map.merge(%{"compare_from" => exp.compare_from, "until" => until})
 
     runs = if version_ids == [], do: [], else: adapter.runs(version_ids, spec, adapter_opts)
 
     states =
       if version_ids != [] and function_exported?(adapter, :version_states, 1),
-        do: adapter.version_states(version_ids)
+        do: version_ids |> adapter.version_states() |> sanitize_states()
 
-    report = Analysis.analyze(exp, runs, until: opts[:until], candidates: exp.candidates)
+    report = Analysis.analyze(exp, runs, until: until, candidates: exp.candidates)
     health = Health.check(report, exp.arms, states) ++ role_conflicts(exp, opts)
 
-    report
-    |> Map.put(:health, health)
-    |> Map.put(:version_states, states)
+    {:ok,
+     report
+     |> Map.put(:health, health)
+     |> Map.put(:version_states, states)
+     |> Map.put(:adapter_opts, Map.drop(adapter_opts, ["runs"]))}
+  end
+
+  # Only the documented keys, scalars only, so the report always encodes.
+  defp sanitize_states(states) when is_map(states) do
+    Map.new(states, fn {id, state} ->
+      {Sessions.normalize_id(id),
+       state
+       |> Map.new()
+       |> Map.take(@state_keys)
+       |> Map.filter(fn {_k, v} -> is_binary(v) or is_boolean(v) or is_number(v) or is_nil(v) end)}
+    end)
+  end
+
+  defp sanitize_states(_), do: nil
+
+  defp encode_report(report) do
+    {:ok, json_roundtrip(report)}
+  rescue
+    e in [Protocol.UndefinedError, Jason.EncodeError] ->
+      {:error, {:unencodable_report, Exception.message(e)}}
   end
 
   @doc false
@@ -544,13 +660,17 @@ defmodule TrackExperiment do
     end
   end
 
-  defp maybe_mark_ready(multi, %Experiment{status: "running"} = exp, %{ready: true}, opts) do
-    multi
-    |> Multi.update(:ready, Experiment.status_changeset(exp, %{status: "ready", ready_at: now()}))
-    |> Multi.insert(:ready_event, event_changeset(exp, "ready", "decision floors met", opts))
+  # `fresh` is the row locked inside this transaction, so a concurrent
+  # conclude/abort can't be overwritten and `ready` is recorded once.
+  defp maybe_mark_ready(repo, %Experiment{status: "running"} = fresh, %{ready: true}, opts) do
+    with {:ok, updated} <-
+           repo.update(Experiment.status_changeset(fresh, %{status: "ready", ready_at: now()})),
+         {:ok, _} <- repo.insert(event_changeset(fresh, "ready", "decision floors met", opts)) do
+      {:ok, updated}
+    end
   end
 
-  defp maybe_mark_ready(multi, _exp, _report, _opts), do: multi
+  defp maybe_mark_ready(_repo, fresh, _report, _opts), do: {:ok, fresh}
 
   defp maybe_health_event(multi, _exp, %{health: []}, _opts), do: multi
 
@@ -566,38 +686,92 @@ defmodule TrackExperiment do
 
   # ── screens ────────────────────────────────────────────────────────
 
-  @doc "Add a candidate (symbol/pair/set/pool) to a screen experiment."
+  @doc """
+  Add a candidate (symbol/pair/set/pool) to a screen experiment. Allowed
+  until the experiment ends.
+  """
   def add_candidate(%Experiment{} = exp, attrs, opts \\ []) do
-    %Candidate{experiment_id: exp.id}
-    |> Candidate.changeset(normalize(attrs))
-    |> repo(opts).insert()
+    with :ok <- status_in(reload(exp.id, opts), ["draft", "running", "ready"]) do
+      %Candidate{experiment_id: exp.id}
+      |> Candidate.changeset(normalize(attrs))
+      |> repo(opts).insert()
+    end
   end
 
   @doc """
   Record a candidate's result for one window (`"screen"`, `"confirm"`,
   …) and optionally its overall `verdict` / resulting
-  `strategy_version_id`.
+  `strategy_version_id`. Only while the experiment is running or ready:
+  a concluded screen's evidence is frozen.
   """
   def record_candidate_result(%Candidate{} = cand, window, result, attrs \\ %{}, opts \\ [])
       when is_binary(window) and is_map(result) do
-    attrs = normalize(attrs)
-    results = Map.put(cand.results || %{}, window, json_roundtrip(result))
+    with :ok <- status_in(reload(cand.experiment_id, opts), ["running", "ready"]) do
+      attrs = normalize(attrs)
+      results = Map.put(cand.results || %{}, window, json_roundtrip(result))
 
-    cand
-    |> Candidate.changeset(Map.put(attrs, "results", results))
-    |> repo(opts).update()
+      cand
+      |> Candidate.changeset(Map.put(attrs, "results", results))
+      |> repo(opts).update()
+    end
   end
 
   # ── internals ──────────────────────────────────────────────────────
 
+  defp reload(id, opts) do
+    Experiment |> where([e], e.id == ^id) |> preload(^@preloads) |> repo(opts).one!()
+  end
+
+  defp lock_status(repo, id, allowed) do
+    case Experiment |> where([e], e.id == ^id) |> lock("FOR UPDATE") |> repo.one() do
+      nil ->
+        {:error, :not_found}
+
+      %Experiment{status: s} = fresh ->
+        if allowed == :any or s in allowed, do: {:ok, fresh}, else: {:error, {:bad_status, s}}
+    end
+  end
+
+  # Lock the row, check its *current* status, build the change from it,
+  # write it and log the event — all in one transaction. `build` returns
+  # `{:ok, changeset, {kind, message, data} | nil}` or `{:error, reason}`.
+  defp guarded(%Experiment{id: id}, allowed, opts, build) do
+    Multi.new()
+    |> Multi.run(:fresh, fn repo, _ -> lock_status(repo, id, allowed) end)
+    |> Multi.run(:built, fn _repo, %{fresh: fresh} ->
+      case build.(fresh) do
+        {:ok, cs, event} -> {:ok, {cs, event}}
+        {:error, _} = err -> err
+      end
+    end)
+    |> Multi.run(:experiment, fn repo, %{built: {cs, _}} -> repo.update(cs) end)
+    |> Multi.run(:event, fn repo, %{built: {_, event}, experiment: exp} ->
+      case event do
+        nil ->
+          {:ok, nil}
+
+        {kind, message, data} ->
+          repo.insert(event_changeset(exp, kind, message, opts, json_roundtrip(data)))
+      end
+    end)
+  end
+
+  defp unwrap({:ok, changes}, key), do: {:ok, Map.fetch!(changes, key)}
+  defp unwrap({:error, _step, reason, _}, _key), do: {:error, reason}
+
   defp insert_arms(multi, arms) do
+    arms = Enum.map(arms, &normalize/1)
+
     arms
-    |> Enum.map(&normalize/1)
     |> Enum.with_index()
     |> Enum.reduce(multi, fn {arm, i}, m ->
       Multi.run(m, {:arm, i}, fn repo, %{experiment: exp} ->
         %Arm{experiment_id: exp.id}
-        |> Arm.changeset(arm |> Map.delete("control") |> Map.put_new("position", i))
+        |> Arm.changeset(
+          arm
+          |> Map.drop(["control", "control_arm_id"])
+          |> Map.put_new("position", i)
+        )
         |> repo.insert()
       end)
     end)
@@ -605,22 +779,23 @@ defmodule TrackExperiment do
       inserted =
         changes
         |> Enum.filter(fn {k, _} -> match?({:arm, _}, k) end)
-        |> Enum.map(fn {{:arm, i}, arm} -> {i, arm} end)
-        |> Map.new()
+        |> Map.new(fn {{:arm, i}, arm} -> {i, arm} end)
 
       by_label = Map.new(inserted, fn {_i, a} -> {a.label, a} end)
 
       arms
-      |> Enum.map(&normalize/1)
       |> Enum.with_index()
       |> Enum.reduce_while({:ok, []}, fn {attrs, i}, {:ok, acc} ->
-        case attrs["control"] do
-          nil ->
+        cond do
+          attrs["control_arm_id"] ->
+            {:halt, {:error, {:use_control_label, inserted[i].label}}}
+
+          is_nil(attrs["control"]) ->
             {:cont, {:ok, acc}}
 
-          label ->
-            case Map.fetch(by_label, label) do
-              {:ok, control} ->
+          true ->
+            case Map.fetch(by_label, attrs["control"]) do
+              {:ok, %Arm{role: "control"} = control} ->
                 {:ok, updated} =
                   inserted[i]
                   |> Ecto.Changeset.change(control_arm_id: control.id)
@@ -628,8 +803,11 @@ defmodule TrackExperiment do
 
                 {:cont, {:ok, [updated | acc]}}
 
+              {:ok, _not_control} ->
+                {:halt, {:error, {:control_label_not_a_control, attrs["control"]}}}
+
               :error ->
-                {:halt, {:error, {:unknown_control_label, label}}}
+                {:halt, {:error, {:unknown_control_label, attrs["control"]}}}
             end
         end
       end)
@@ -638,8 +816,14 @@ defmodule TrackExperiment do
 
   defp resolve_control_label(%{"control" => label} = attrs, arms) when is_binary(label) do
     case Enum.find(arms, &(&1.label == label)) do
-      nil -> {:error, {:unknown_control_label, label}}
-      arm -> {:ok, attrs |> Map.delete("control") |> Map.put("control_arm_id", arm.id)}
+      nil ->
+        {:error, {:unknown_control_label, label}}
+
+      %Arm{role: "control"} = arm ->
+        {:ok, attrs |> Map.delete("control") |> Map.put("control_arm_id", arm.id)}
+
+      _ ->
+        {:error, {:control_label_not_a_control, label}}
     end
   end
 
@@ -651,32 +835,50 @@ defmodule TrackExperiment do
         cs
 
       id ->
-        if Enum.any?(arms, &(&1.id == id)),
+        if Enum.any?(arms, &(&1.id == id and &1.role == "control")),
           do: cs,
-          else: Ecto.Changeset.add_error(cs, :control_arm_id, "is not an arm of this experiment")
+          else:
+            Ecto.Changeset.add_error(
+              cs,
+              :control_arm_id,
+              "is not a control arm of this experiment"
+            )
     end
   end
 
-  defp put_tags_step(multi, names, _opts) do
-    names = names |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == "")) |> Enum.uniq()
+  defp put_tags_step(multi, names) do
+    names =
+      names
+      |> Enum.map(&to_string/1)
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
 
     Multi.run(multi, :tags, fn repo, %{experiment: exp} ->
-      tags = Enum.map(names, &get_or_create_tag(repo, &1))
+      names
+      |> Enum.reduce_while({:ok, []}, fn name, {:ok, acc} ->
+        case get_or_create_tag(repo, name) do
+          {:ok, tag} -> {:cont, {:ok, [tag | acc]}}
+          {:error, _} = err -> {:halt, err}
+        end
+      end)
+      |> case do
+        {:ok, tags} ->
+          exp
+          |> repo.preload(:tags, force: true)
+          |> Ecto.Changeset.change()
+          |> Ecto.Changeset.put_assoc(:tags, Enum.reverse(tags))
+          |> repo.update()
 
-      exp
-      |> repo.preload(:tags, force: true)
-      |> Ecto.Changeset.change()
-      |> Ecto.Changeset.put_assoc(:tags, tags)
-      |> repo.update()
+        err ->
+          err
+      end
     end)
   end
 
   defp get_or_create_tag(repo, name) do
-    repo.insert!(Tag.changeset(%{name: name}),
-      on_conflict: [set: [name: name]],
-      conflict_target: :name,
-      returning: true
-    )
+    Tag.changeset(%{name: name})
+    |> repo.insert(on_conflict: [set: [name: name]], conflict_target: :name, returning: true)
   end
 
   defp event_step(multi, kind, opts, message \\ nil) do
@@ -690,21 +892,6 @@ defmodule TrackExperiment do
       {:ok, %{experiment: exp}} -> {:ok, repo(opts).preload(exp, @preloads, force: true)}
       {:error, _step, reason, _} -> {:error, reason}
     end
-  end
-
-  defp transition(exp, changes, kind, opts, message) do
-    exp
-    |> Experiment.status_changeset(changes)
-    |> update_with_event(kind, opts, message, %{})
-  end
-
-  defp update_with_event(changeset, kind, opts, message, data) do
-    Multi.new()
-    |> Multi.update(:experiment, changeset)
-    |> Multi.insert(:event, fn %{experiment: exp} ->
-      event_changeset(exp, kind, message, opts, json_roundtrip(data))
-    end)
-    |> transact(opts)
   end
 
   defp add_event(exp, kind, message, opts) do
@@ -721,11 +908,20 @@ defmodule TrackExperiment do
     })
   end
 
+  defp local_today(spec, opts) do
+    Keyword.get_lazy(opts, :today, fn ->
+      DateTime.utc_now() |> DateTime.shift_zone!(spec.session_timezone) |> DateTime.to_date()
+    end)
+  end
+
   defp now, do: DateTime.utc_now()
 
   defp normalize(attrs) when is_map(attrs) do
     Map.new(attrs, fn {k, v} -> {to_string(k), v} end)
   end
+
+  defp stringify(map) when is_map(map), do: Map.new(map, fn {k, v} -> {to_string(k), v} end)
+  defp stringify(list) when is_list(list), do: list |> Map.new() |> stringify()
 
   @doc false
   def json_roundtrip(term), do: term |> Jason.encode!() |> Jason.decode!()

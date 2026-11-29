@@ -35,10 +35,14 @@ defmodule TrackExperiment.Outcomes do
       the spec's timezone/date rule is skipped.
     * `:entry_at` / `:exit_at` — `DateTime` (or UTC `NaiveDateTime`);
       used to date the run when `:session_date` is absent.
-    * `:exit_reason` — optional, for the exit mix and health checks.
+    * `:exit_reason` — optional, for the exit-reason mix in the readout.
 
-  `opts` is `spec.adapter_opts` merged with any `:adapter_opts` passed to
-  `TrackExperiment.snapshot/2`.
+  `opts` is a map with **string keys**: `spec.adapter_opts`, merged with
+  any `:adapter_opts` passed to `TrackExperiment.snapshot/2`, plus
+  `"compare_from"` and `"until"` (`Date`s or nil) so the adapter can
+  restrict its query to the window. Version ids passed in are lower-case
+  hyphenated UUID strings; the library also normalises the
+  `:version_id` you return, so raw 16-byte binaries are fine.
   """
 
   @type run :: %{

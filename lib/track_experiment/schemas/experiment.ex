@@ -5,8 +5,10 @@ defmodule TrackExperiment.Schemas.Experiment do
 
   ## Lifecycle
 
-      draft ──start──▶ running ──(floors met)──▶ ready ──conclude──▶ concluded
-                          └────────────── abort ─────────────▶ aborted
+      draft ──start──▶ running ──(floors met)──▶ ready
+                          │                        │
+                          └──── conclude ──────────┴──▶ concluded
+      draft / running / ready ──── abort ────────────▶ aborted
 
   `draft` is fully editable. From `running` on, the pre-registered
   fields (`@locked_fields`) and the arms are frozen; free-text `notes`,

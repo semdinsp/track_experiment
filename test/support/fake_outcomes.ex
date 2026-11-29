@@ -1,13 +1,16 @@
 defmodule TrackExperiment.FakeOutcomes do
   @moduledoc false
-  # Test adapter: the runs and version states come in through
-  # `adapter_opts` (`snapshot(exp, adapter_opts: %{runs: [...], states: %{...}})`),
-  # so tests stay async and need no host tables.
+  # Test adapter: runs come in through `adapter_opts`
+  # (`snapshot(exp, adapter_opts: %{runs: [...]})`, string-keyed by the time
+  # they arrive); version states come from the `:fake_version_states`
+  # process-dictionary key (see DataCase.put_version_states/1).
   @behaviour TrackExperiment.Outcomes
 
   @impl true
   def runs(version_ids, _spec, opts) do
-    opts |> Map.get(:runs, []) |> Enum.filter(&(&1.version_id in version_ids))
+    opts
+    |> Map.get("runs", [])
+    |> Enum.filter(&(TrackExperiment.Sessions.normalize_id(&1.version_id) in version_ids))
   end
 
   @impl true
