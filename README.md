@@ -177,6 +177,24 @@ and sd held, and nil when no sample size would adopt.
 each group, plus each treatment that isn't in a group. A `screen` is
 ready once it has candidates and none is pending.
 
+### Pooled-arm readouts vs per-pair readouts
+
+The library judges each treatment against **its own** control, session by
+session, and pools a group by averaging those pair differences per
+session. Some older readouts compared all versions of an arm, pooled,
+with all controls, pooled, per session. **The two can disagree, even in
+sign.** When parents trade at very different rates, a few heavy-trading
+parents dominate the pooled control, and the comparison measures parent
+mix as much as the change being tested.
+
+trading_system's exit-test-2026-10-02 is an example: 8 parents × 4 exit
+arms. The recorded pooled readout was +4.0 to +7.5 bps per session for
+every arm. The per-pair group statistic on the same runs was −5.7
+(tp1.0), −5.7 (tp1.25), −4.9 (tp1.5) and −1.2 (trail1.0). The library
+has no pooled-arm mode on purpose. When you compare against an old
+readout, expect this difference, and treat the per-pair number as the
+estimate of the change itself.
+
 ### Health checks (on every snapshot)
 
 - `no_trades`: an arm with 0 closes while another arm already has
@@ -188,6 +206,11 @@ ready once it has candidates and none is pending.
 - `no_control`: a treatment has no control it can be judged against.
 - `not_diverged`: the treatment and its control have been identical on
   every session so far.
+- `excluded_runs`: more than 10% of an arm's countable runs came back
+  unscored. The adapter returns `value: nil` with an `:excluded_reason`,
+  for example R on a run with no stop. Every arm reports `excluded` and
+  `excluded_reasons` either way, so partial dropout is visible, not
+  silent.
 - `unmatched_runs`: the adapter returned runs whose version id is no
   arm's. These runs are left out of the readout.
 - `role_conflict`: the version is an arm in another active experiment,
@@ -198,7 +221,11 @@ ready once it has candidates and none is pending.
 `TrackExperiment.protected_version_ids/1` returns a `MapSet` of the
 versions that are arms of a running or ready experiment.
 `protected?/2` checks one version. Retire, promote and lifecycle jobs
-should skip these. This replaces tag-prefix conventions such as `ab:`,
+should skip these. These functions are safe to call before the
+library's migration has run: a missing table logs a warning and means
+"nothing protected" (any other error raises). Inside a host transaction
+they use their own savepoint, so a missing table never aborts the
+host's transaction. This replaces tag-prefix conventions such as `ab:`,
 `-control:` and `Experiment-Hold`.
 
 ## Adding it to an app
