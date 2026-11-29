@@ -61,6 +61,16 @@ defmodule TrackExperiment.Stats do
     %{n: n, mean: m, sd: s, lcb: lcb, ucb: ucb, q: q}
   end
 
+  # The workspace's one-sided z constants, as `TradingCore.Stats.z/1`
+  # defines them (1.2816 / 1.645, not the exact quantiles), so unadjusted
+  # readouts reproduce the apps' existing reports. Inlined rather than
+  # depending on trading_core: a path dep breaks hosts that fetch this
+  # library by git into deps/. A test asserts they still match.
+  @trading_core_z %{p90: 1.2816, p95: 1.645}
+
+  @doc false
+  def trading_core_z, do: @trading_core_z
+
   @doc """
   One-sided critical value for `opts` at `df` degrees of freedom.
   `nil` when `df < 1` under `:t`.
@@ -71,7 +81,7 @@ defmodule TrackExperiment.Stats do
     alpha = Keyword.get(opts, :alpha)
 
     case {dist, alpha} do
-      {:z, nil} when level in [:p90, :p95] -> TradingCore.Stats.z(level)
+      {:z, nil} when is_map_key(@trading_core_z, level) -> Map.fetch!(@trading_core_z, level)
       {:z, nil} -> normal_quantile(1.0 - level_alpha(level))
       {:z, a} -> normal_quantile(1.0 - a)
       {:t, _} when df < 1 -> nil

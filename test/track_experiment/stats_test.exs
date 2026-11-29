@@ -23,6 +23,10 @@ defmodule TrackExperiment.StatsTest do
       assert Stats.summary(xs, level: :p95).q == 1.645
     end
 
+    test "the inlined z constants still match TradingCore.Stats.z/1" do
+      for {level, z} <- Stats.trading_core_z(), do: assert(TradingCore.Stats.z(level) == z)
+    end
+
     test "summary returns nil bounds rather than 0.0 when n < 2" do
       assert %{lcb: nil, ucb: nil, sd: nil} = Stats.summary([1.0])
     end
