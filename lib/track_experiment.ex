@@ -339,7 +339,9 @@ defmodule TrackExperiment do
 
   @doc """
   Record a past experiment as it was: any status (usually `concluded`),
-  outcome, dates and arms, marked `imported: true`. Skips the lifecycle
+  outcome, dates, arms and — for a screen — `candidates` (each with
+  `label`, `symbols`, `group`, `results` per window, `verdict`,
+  `strategy_version_id`), marked `imported: true`. Skips the lifecycle
   and the lock. Results are stored as text unless snapshots are taken
   afterwards. User-only (see the trust boundary above).
   """
@@ -347,14 +349,39 @@ defmodule TrackExperiment do
     attrs = normalize(attrs)
     {arms, attrs} = Map.pop(attrs, "arms", [])
     {tags, attrs} = Map.pop(attrs, "tags", [])
+    {candidates, attrs} = Map.pop(attrs, "candidates", [])
 
     Multi.new()
     |> Multi.insert(:experiment, Experiment.import_changeset(attrs))
     |> insert_arms(arms)
+    |> insert_candidates(candidates)
     |> put_tags_step(tags)
     |> event_step("imported", opts, Map.get(attrs, "source_ref"))
     |> transact(opts)
   end
+
+  # Candidates of an imported screen, written with the experiment so a
+  # finished screen can be loaded already concluded (add_candidate/3 and
+  # record_candidate_result/5 refuse ended experiments by design).
+  defp insert_candidates(multi, candidates) do
+    (candidates || [])
+    |> Enum.map(&normalize/1)
+    |> Enum.with_index()
+    |> Enum.reduce(multi, fn {attrs, i}, m ->
+      Multi.run(m, {:candidate, i}, fn repo, %{experiment: exp} ->
+        attrs = Map.update(attrs, "results", %{}, &stringify_results/1)
+
+        %Candidate{experiment_id: exp.id}
+        |> Candidate.changeset(attrs)
+        |> repo.insert()
+      end)
+    end)
+  end
+
+  # Window results arrive with atom or string keys; store them as JSON
+  # would (string keys all the way down), like record_candidate_result/5.
+  defp stringify_results(results) when is_map(results), do: json_roundtrip(results)
+  defp stringify_results(other), do: other
 
   @doc """
   Edit an experiment. Drafts accept every field; once started the

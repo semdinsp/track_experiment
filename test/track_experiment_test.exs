@@ -466,4 +466,61 @@ defmodule TrackExperimentTest do
       assert snap.report["screen"]["luck"]["n"] == 2
     end
   end
+
+  describe "import with candidates" do
+    test "a finished screen imports already concluded, with its candidates and luck count" do
+      {:ok, exp} =
+        TrackExperiment.import_experiment(%{
+          slug: "new-pairs-screens-2026-11",
+          title: "New pairs screens (Nov)",
+          kind: "screen",
+          status: "concluded",
+          outcome: "adopted",
+          learning: "Industrials/materials pass most often",
+          candidates: [
+            %{
+              label: "ORLY/AZO",
+              symbols: ["ORLY", "AZO"],
+              group: "consumer",
+              verdict: "passed",
+              results: %{screen: %{passed: true, lcb95: 0.12}, confirm: %{passed: true}}
+            },
+            %{
+              label: "PLD/PSA",
+              symbols: ["PLD", "PSA"],
+              group: "reit",
+              verdict: "failed",
+              results: %{"screen" => %{"passed" => false}}
+            }
+          ]
+        })
+
+      assert exp.status == "concluded" and exp.imported
+      assert Enum.map(exp.candidates, & &1.label) == ["ORLY/AZO", "PLD/PSA"]
+      [orly | _] = exp.candidates
+
+      assert orly.results == %{
+               "screen" => %{"passed" => true, "lcb95" => 0.12},
+               "confirm" => %{"passed" => true}
+             }
+
+      {:ok, report} = TrackExperiment.preview(exp, @opts)
+      assert report.screen.luck.passed == 1 and report.screen.luck.n == 2
+      assert report.ready
+    end
+
+    test "an invalid candidate rolls the whole import back" do
+      assert {:error, %Ecto.Changeset{}} =
+               TrackExperiment.import_experiment(%{
+                 slug: "bad-screen",
+                 title: "t",
+                 kind: "screen",
+                 status: "concluded",
+                 outcome: "dropped",
+                 candidates: [%{label: "A/B", verdict: "maybe"}]
+               })
+
+      assert TrackExperiment.get_experiment("bad-screen") == nil
+    end
+  end
 end
