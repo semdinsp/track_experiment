@@ -617,5 +617,46 @@ defmodule TrackExperiment.Web.PagesTest do
     end
   end
 
+  describe "learnings cards" do
+    test "each learning is its own card headed by a link to its experiment", %{conn: conn} do
+      for {slug, title} <- [{"lit-a", "Literature A"}, {"lit-b", "Literature B"}] do
+        {:ok, _} =
+          TrackExperiment.import_experiment(%{
+            slug: slug,
+            title: title,
+            kind: "observational",
+            status: "concluded",
+            outcome: "dropped",
+            # Same learning text twice: the cards must still be distinct.
+            learning: "Literature signals don't survive costs",
+            conclusion: "Lost 4 bps net per trade\nDetails in the notes",
+            concluded_at: ~U[2026-11-01 00:00:00Z]
+          })
+      end
+
+      {:ok, view, _html} = live(conn, "/experiments/learnings")
+
+      for slug <- ["lit-a", "lit-b"] do
+        card = "#learning-#{slug} article"
+        assert has_element?(view, card <> " header a[href='/experiments/#{slug}']")
+
+        assert has_element?(
+                 view,
+                 card <> " header a[href='/experiments/#{slug}']",
+                 "Open experiment →"
+               )
+
+        assert has_element?(view, card <> " footer", slug)
+        assert has_element?(view, card, "Literature signals don't survive costs")
+        assert has_element?(view, card, "Lost 4 bps net per trade")
+        refute has_element?(view, card, "Details in the notes")
+      end
+
+      assert has_element?(view, "#learning-lit-a header a", "Literature A")
+      assert has_element?(view, "#learning-lit-b header a", "Literature B")
+      assert has_element?(view, "ol.space-y-3")
+    end
+  end
+
   def actor_name(_assigns), do: "scott"
 end

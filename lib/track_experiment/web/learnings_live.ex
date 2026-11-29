@@ -60,20 +60,55 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
             {if @learnings == [], do: "No learnings yet — they're recorded when an experiment is concluded.", else: "Nothing matches."}
           </p>
 
-          <ol class="space-y-px border border-base-300 bg-base-300">
-            <li :for={e <- @shown} class="bg-base-100 px-4 py-3">
-              <p class="border-l-2 border-primary pl-3 text-base">{e.learning}</p>
-              <div class="mt-2 flex flex-wrap items-center gap-2 pl-3 text-xs">
-                <.outcome_badge outcome={e.outcome} />
-                <.link navigate={Web.href(@base, e.slug)} class="hover:text-primary">{e.title}</.link>
-                <span class="font-data text-[11px] text-base-content/50">{date(e.concluded_at)}</span>
-                <span :for={t <- e.tags} class="font-data text-[11px] text-secondary">#{t.name}</span>
-              </div>
+          <ol class="space-y-3" aria-label="Learnings">
+            <li :for={e <- @shown} id={"learning-" <> e.slug}>
+              <article class="border border-base-300 bg-base-100" aria-labelledby={"learning-title-" <> e.slug}>
+                <header class="flex flex-wrap items-center justify-between gap-2 border-b border-base-300 bg-base-200 px-4 py-2">
+                  <div class="flex min-w-0 flex-wrap items-center gap-2">
+                    <.link
+                      id={"learning-title-" <> e.slug}
+                      navigate={Web.href(@base, e.slug)}
+                      class="font-semibold uppercase tracking-wide text-base-content hover:text-primary"
+                    >
+                      {e.title}
+                    </.link>
+                    <.outcome_badge outcome={e.outcome} />
+                    <.badge>{humanize(e.kind)}</.badge>
+                    <span class="font-data text-[11px] text-base-content/50">{date(e.concluded_at)}</span>
+                  </div>
+                  <.link
+                    navigate={Web.href(@base, e.slug)}
+                    class="whitespace-nowrap text-xs uppercase tracking-wider text-primary hover:underline"
+                  >
+                    Open experiment →
+                  </.link>
+                </header>
+                <div class="space-y-2 px-4 py-3">
+                  <p class="border-l-2 border-primary pl-3 text-base">{e.learning}</p>
+                  <p :if={first_line(e.conclusion)} class="pl-3 text-sm text-base-content/60">
+                    {first_line(e.conclusion)}
+                  </p>
+                </div>
+                <footer class="flex flex-wrap items-center gap-2 border-t border-base-300 px-4 py-1.5">
+                  <span class="font-data text-[11px] text-base-content/50">{e.slug}</span>
+                  <span :for={t <- e.tags} class="font-data text-[11px] text-secondary">#{t.name}</span>
+                </footer>
+              </article>
             </li>
           </ol>
         </div>
       </.page>
       """
+    end
+
+    # The conclusion's first line, as evidence for the rule.
+    defp first_line(nil), do: nil
+
+    defp first_line(text) do
+      case text |> String.split("\n", parts: 2) |> hd() |> String.trim() do
+        "" -> nil
+        line -> line
+      end
     end
 
     defp filter(learnings, ""), do: learnings
@@ -83,7 +118,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
       Enum.filter(learnings, fn e ->
         Enum.any?(
-          [e.learning, e.title, e.slug],
+          [e.learning, e.title, e.slug, e.conclusion],
           &(&1 && String.contains?(String.downcase(&1), q))
         )
       end)
