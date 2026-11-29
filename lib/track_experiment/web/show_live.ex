@@ -252,7 +252,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       assigns = assign(assigns, :active?, assigns.exp.status in ["running", "ready"])
 
       ~H"""
-      <.page flash={@flash} current_scope={assigns[:current_scope]}>
+      <.page flash={@flash} current_scope={assigns[:current_scope]} host={assigns}>
         <div class="space-y-4">
           <.link navigate={Web.href(@base)} class="text-xs uppercase tracking-wider text-base-content/60 hover:text-primary">
             ← Experiments

@@ -19,13 +19,20 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     @doc """
     Wraps the page in the host's layout (`config :track_experiment, :web,
     layout: {HostWeb.Layouts, :app}`), passing `flash` and
-    `current_scope` the way the host's own LiveViews do.
+    `current_scope` the way the host's own LiveViews do — plus any other
+    socket assigns the host's layout needs, listed in
+    `config :track_experiment, :web, layout_assigns: [:hub_connected]`
+    (set by the host's `on_mount`). `host` is the page's assigns.
     """
     attr(:flash, :map, required: true)
     attr(:current_scope, :any, default: nil)
+    attr(:host, :map, default: %{})
     slot(:inner_block, required: true)
 
     def page(assigns) do
+      extra = Map.take(assigns.host, TrackExperiment.Web.config(:layout_assigns) || [])
+      assigns = assigns |> Map.delete(:host) |> Map.merge(extra)
+
       case TrackExperiment.Web.config(:layout) do
         {mod, fun} -> apply(mod, fun, [assigns])
         nil -> ~H"<div class='p-6'>{render_slot(@inner_block)}</div>"

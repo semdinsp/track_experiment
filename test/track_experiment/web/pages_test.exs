@@ -596,5 +596,26 @@ defmodule TrackExperiment.Web.PagesTest do
     end
   end
 
+  describe "layout_assigns" do
+    test "configured host assigns reach the host layout", %{conn: conn} do
+      web = Application.get_env(:track_experiment, :web)
+      on_exit(fn -> Application.put_env(:track_experiment, :web, web) end)
+
+      conn = Plug.Test.init_test_session(conn, %{"user_email" => "t@example.com", "hub" => true})
+
+      {:ok, _v, html} = live(conn, "/experiments")
+      assert html =~ ~s(data-hub="false")
+
+      Application.put_env(
+        :track_experiment,
+        :web,
+        Keyword.put(web, :layout_assigns, [:hub_connected])
+      )
+
+      {:ok, _v, html} = live(conn, "/experiments")
+      assert html =~ ~s(data-hub="true")
+    end
+  end
+
   def actor_name(_assigns), do: "scott"
 end

@@ -6,11 +6,12 @@ defmodule TrackExperiment.TestLayouts do
 
   attr :flash, :map, required: true
   attr :current_scope, :any, default: nil
+  attr :hub_connected, :boolean, default: false
   slot :inner_block, required: true
 
   def app(assigns) do
     ~H"""
-    <main id="host-layout">
+    <main id="host-layout" data-hub={to_string(@hub_connected)}>
       <p :if={msg = Phoenix.Flash.get(@flash, :info)} id="flash-info">{msg}</p>
       <p :if={msg = Phoenix.Flash.get(@flash, :error)} id="flash-error">{msg}</p>
       {render_slot(@inner_block)}
@@ -59,7 +60,10 @@ defmodule TrackExperiment.TestAuth do
         email -> %{user: %{email: email}}
       end
 
-    {:cont, Phoenix.Component.assign(socket, :current_scope, scope)}
+    {:cont,
+     socket
+     |> Phoenix.Component.assign(:current_scope, scope)
+     |> Phoenix.Component.assign(:hub_connected, session["hub"] == true)}
   end
 end
 

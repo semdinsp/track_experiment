@@ -255,6 +255,28 @@ defmodule TrackExperiment do
     |> MapSet.new()
   end
 
+  @doc """
+  Slugs of the running or ready experiments `version_id` is an arm of —
+  for a host's "can't retire: arm of …" refusal message. `[]` for a
+  non-UUID or an unprotected version.
+  """
+  def active_experiment_slugs(version_id, opts \\ []) do
+    case Ecto.UUID.cast(version_id) do
+      {:ok, vid} ->
+        from(a in Arm,
+          join: e in assoc(a, :experiment),
+          where: e.status in ^Experiment.active_statuses() and a.strategy_version_id == ^vid,
+          distinct: true,
+          order_by: e.slug,
+          select: e.slug
+        )
+        |> repo(opts).all()
+
+      :error ->
+        []
+    end
+  end
+
   @doc "Whether `version_id` is in `protected_version_ids/1`. `false` for a non-UUID."
   def protected?(version_id, opts \\ []) do
     case Ecto.UUID.cast(version_id) do
@@ -464,7 +486,7 @@ defmodule TrackExperiment do
   defp adapter_supports?(spec, opts) do
     adapter = optional_outcomes(opts)
 
-    if adapter && function_exported?(adapter, :supports?, 1) do
+    if adapter && exports?(adapter, :supports?, 1) do
       case adapter.supports?(spec) do
         :ok -> :ok
         {:error, reason} -> {:error, {:unsupported_spec, reason}}
@@ -478,7 +500,7 @@ defmodule TrackExperiment do
     adapter = optional_outcomes(opts)
     ids = arms |> Enum.map(& &1.strategy_version_id) |> Enum.reject(&is_nil/1)
 
-    if adapter != nil and ids != [] and function_exported?(adapter, :version_states, 1) do
+    if adapter != nil and ids != [] and exports?(adapter, :version_states, 1) do
       states =
         ids |> Enum.map(&Sessions.normalize_id/1) |> adapter.version_states() |> sanitize_states()
 
@@ -852,7 +874,7 @@ defmodule TrackExperiment do
     runs = if version_ids == [], do: [], else: adapter.runs(version_ids, spec, adapter_opts)
 
     states =
-      if version_ids != [] and function_exported?(adapter, :version_states, 1),
+      if version_ids != [] and exports?(adapter, :version_states, 1),
         do: version_ids |> adapter.version_states() |> sanitize_states()
 
     report = Analysis.analyze(exp, runs, until: until, candidates: exp.candidates)
@@ -1202,6 +1224,13 @@ defmodule TrackExperiment do
         if Time.compare(DateTime.to_time(local), close) == :lt, do: Date.add(date, -1), else: date
     end
   end
+
+  # Optional adapter callbacks. `function_exported?/3` is false for a
+  # module that isn't loaded yet — the norm in interactive mode
+  # (`iex -S mix`, how the live apps run) until its first call — so load
+  # it first, or start/2 would silently skip its safety checks.
+  defp exports?(mod, fun, arity),
+    do: Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity)
 
   defp local_today(spec, opts) do
     Keyword.get_lazy(opts, :today, fn ->

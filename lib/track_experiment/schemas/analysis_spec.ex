@@ -99,8 +99,9 @@ defmodule TrackExperiment.Schemas.AnalysisSpec do
     field :session_aggregate, Ecto.Enum, values: [:sum, :mean], default: :sum
     field :session_alignment, Ecto.Enum, values: [:pair, :all_arms], default: :pair
     field :empty_session, Ecto.Enum, values: [:skip, :zero], default: :skip
+    field :group_pooling, Ecto.Enum, values: [:session_mean, :stacked], default: :session_mean
 
-    field :level, Ecto.Enum, values: [:p90, :p95], default: :p90
+    field :level, Ecto.Enum, values: [:p90, :p95, :p975], default: :p90
     field :distribution, Ecto.Enum, values: [:z, :t], default: :z
     field :multiple_testing, Ecto.Enum, values: [:none, :bonferroni, :holm], default: :none
 
@@ -131,7 +132,7 @@ defmodule TrackExperiment.Schemas.AnalysisSpec do
   # threshold would silently flip decisions rather than fail.
   @nullable ~w(max_sessions)a
   @fields ~w(metric cost_basis session_timezone session_date_from session_aggregate
-             session_alignment empty_session level distribution multiple_testing
+             session_alignment empty_session group_pooling level distribution multiple_testing
              min_sessions min_closes max_sessions decision_looks adopt_lcb_above
              adopt_min_effect drop_mean_at_or_below sign_test bootstrap permutation seed
              resamples screen_alpha adapter_opts)a
