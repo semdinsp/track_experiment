@@ -8,8 +8,11 @@ defmodule TrackExperiment.Sessions do
   alias TrackExperiment.Schemas.AnalysisSpec
 
   @doc """
-  Groups `runs` into `%{version_id => %{closes, by_session, exit_reasons}}`,
-  where `by_session` maps each `Date` to the session's aggregated value.
+  Groups `runs` into
+  `%{version_id => %{closes, by_session, closes_by_session, exit_reasons}}`,
+  where `by_session` maps each `Date` to the session's aggregated value
+  and `closes_by_session` to that session's run count. Version ids are
+  normalised with `normalize_id/1`.
 
   `opts`: `:from` / `:until` (inclusive `Date`s) bound the window.
   """
@@ -20,12 +23,17 @@ defmodule TrackExperiment.Sessions do
     runs
     |> Enum.map(fn run -> {run, session_date(run, spec)} end)
     |> Enum.filter(fn {_run, date} -> in_window?(date, from, until) end)
-    |> Enum.group_by(fn {run, _} -> run.version_id end)
+    |> Enum.group_by(fn {run, _} -> normalize_id(run.version_id) end)
     |> Map.new(fn {version_id, dated} ->
+      values_by_date =
+        Enum.group_by(dated, fn {_run, date} -> date end, fn {run, _} -> to_float(run.value) end)
+
       by_session =
-        dated
-        |> Enum.group_by(fn {_run, date} -> date end, fn {run, _} -> to_float(run.value) end)
-        |> Map.new(fn {date, values} -> {date, aggregate(values, spec.session_aggregate)} end)
+        Map.new(values_by_date, fn {date, values} ->
+          {date, aggregate(values, spec.session_aggregate)}
+        end)
+
+      closes_by_session = Map.new(values_by_date, fn {date, values} -> {date, length(values)} end)
 
       exit_reasons =
         dated
@@ -33,9 +41,30 @@ defmodule TrackExperiment.Sessions do
         |> Enum.reject(&is_nil/1)
         |> Enum.frequencies()
 
-      {version_id, %{closes: length(dated), by_session: by_session, exit_reasons: exit_reasons}}
+      {version_id,
+       %{
+         closes: length(dated),
+         by_session: by_session,
+         closes_by_session: closes_by_session,
+         exit_reasons: exit_reasons
+       }}
     end)
   end
+
+  @doc """
+  Canonical form of a version id: a lower-case hyphenated UUID string,
+  whether the adapter returned that, an upper-case string, or the raw
+  16-byte binary a schemaless query yields. Anything that isn't a UUID
+  is returned unchanged.
+  """
+  def normalize_id(id) when is_binary(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, uuid} -> uuid
+      :error -> id
+    end
+  end
+
+  def normalize_id(id), do: id
 
   @doc "The session `Date` a run belongs to under `spec`."
   def session_date(%{session_date: %Date{} = d}, _spec), do: d

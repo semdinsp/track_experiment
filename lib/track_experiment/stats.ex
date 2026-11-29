@@ -104,11 +104,12 @@ defmodule TrackExperiment.Stats do
 
   @doc """
   One-sided p-value for H0: mean ≤ 0 vs H1: mean > 0. `nil` when not
-  computable (n < 2 or sd = 0).
+  computable (n < 2). With zero spread the evidence is degenerate but
+  unambiguous: 0.0 when every value is positive, 1.0 otherwise.
   """
   def one_sided_p(nil, _sd, _n, _dist), do: nil
   def one_sided_p(_mean, nil, _n, _dist), do: nil
-  def one_sided_p(_mean, sd, _n, _dist) when sd == 0, do: nil
+  def one_sided_p(mean, sd, _n, _dist) when sd == 0, do: if(mean > 0, do: 0.0, else: 1.0)
 
   def one_sided_p(mean, sd, n, dist) do
     stat = mean / (sd / :math.sqrt(n))
@@ -195,11 +196,13 @@ defmodule TrackExperiment.Stats do
   resampled mean at the lower `alpha` percentile.
   """
   def bootstrap_mean(xs, opts \\ [])
-  def bootstrap_mean(xs, _opts) when length(xs) < 2, do: %{p_le_zero: nil, lcb: nil}
+
+  def bootstrap_mean(xs, opts) when length(xs) < 2,
+    do: %{p_le_zero: nil, lcb: nil, alpha: bootstrap_alpha(opts)}
 
   def bootstrap_mean(xs, opts) do
     resamples = Keyword.get(opts, :resamples, 10_000)
-    alpha = Keyword.get(opts, :alpha, level_alpha(Keyword.get(opts, :level, :p90)))
+    alpha = bootstrap_alpha(opts)
     tuple = List.to_tuple(xs)
     n = tuple_size(tuple)
     state = seed_state(Keyword.get(opts, :seed, 1))
@@ -220,9 +223,13 @@ defmodule TrackExperiment.Stats do
 
     %{
       p_le_zero: Enum.count(means, &(&1 <= 0)) / resamples,
-      lcb: Enum.at(sorted, idx)
+      lcb: Enum.at(sorted, idx),
+      alpha: alpha
     }
   end
+
+  defp bootstrap_alpha(opts),
+    do: Keyword.get(opts, :alpha, level_alpha(Keyword.get(opts, :level, :p90)))
 
   @doc """
   Sign-flip permutation test of mean > 0 on paired differences
@@ -266,12 +273,13 @@ defmodule TrackExperiment.Stats do
     end
   end
 
-  defp flipped_sum(abs_xs, mask) do
-    abs_xs
-    |> Enum.with_index()
-    |> Enum.reduce(0.0, fn {x, i}, acc ->
-      if Bitwise.band(Bitwise.bsr(mask, i), 1) == 1, do: acc - x, else: acc + x
-    end)
+  defp flipped_sum(abs_xs, mask), do: flipped_sum(abs_xs, mask, 0.0)
+
+  defp flipped_sum([], _mask, acc), do: acc
+
+  defp flipped_sum([x | rest], mask, acc) do
+    acc = if Bitwise.band(mask, 1) == 1, do: acc - x, else: acc + x
+    flipped_sum(rest, Bitwise.bsr(mask, 1), acc)
   end
 
   defp seed_state(seed) when is_integer(seed),

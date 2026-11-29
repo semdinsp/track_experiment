@@ -209,8 +209,10 @@ defmodule TrackExperiment.AnalysisTest do
 
     pb = Enum.find(plain.pairs, &(&1.treatment == "B"))
     bb = Enum.find(bonf.pairs, &(&1.treatment == "B"))
-    assert bb.paired.lcb < pb.paired.lcb
+    assert bb.decision_stats.lcb < pb.decision_stats.lcb
     assert bb.adjusted_alpha == 0.05
+    # The full-data `paired` block is informational and never adjusted.
+    assert bb.paired.lcb == pb.paired.lcb
   end
 
   test "holm requires the adjusted p to clear alpha" do

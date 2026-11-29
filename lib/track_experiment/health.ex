@@ -14,6 +14,9 @@ defmodule TrackExperiment.Health do
     * `:not_diverged` — a pair whose per-session differences are all
       exactly zero over `@dead_after`+ sessions (the arms haven't
       diverged yet, e.g. a roll rule that only bites later).
+    * `:unmatched_runs` — the adapter returned runs whose version id is
+      no arm's (often a raw-binary or differently formatted id), so they
+      were left out of the readout.
     * `:role_conflict` — added by `TrackExperiment` from the database: the
       version is also an arm, in another role, of another active
       experiment (open30 treatments were dir30 controls).
@@ -30,14 +33,17 @@ defmodule TrackExperiment.Health do
   """
   def check(report, arms, version_states) do
     no_trades(report) ++
+      unmatched(report) ++
       inactive(arms, version_states) ++
       duplicates(arms) ++
       no_control(report) ++
       not_diverged(report)
   end
 
+  # Judged on what arms actually traded (before filling/alignment), so an
+  # all_arms intersection emptied by one dead arm still flags it.
   defp no_trades(%{arms: arm_stats}) do
-    most = arm_stats |> Enum.map(& &1.sessions) |> Enum.max(fn -> 0 end)
+    most = arm_stats |> Enum.map(& &1.sessions_traded) |> Enum.max(fn -> 0 end)
 
     if most >= @dead_after do
       arm_stats
@@ -49,6 +55,11 @@ defmodule TrackExperiment.Health do
       []
     end
   end
+
+  defp unmatched(%{unmatched_runs: n}) when is_integer(n) and n > 0,
+    do: [warning(:unmatched_runs, nil, "#{n} runs matched no arm's version id")]
+
+  defp unmatched(_report), do: []
 
   defp inactive(_arms, nil), do: []
 

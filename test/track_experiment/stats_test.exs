@@ -64,8 +64,25 @@ defmodule TrackExperiment.StatsTest do
       assert p.p_one_sided > 0 and p.p_one_sided < 0.5
     end
 
-    test "one_sided_p is nil when sd is zero" do
-      assert Stats.paired([1.0, 1.0, 1.0]).p_one_sided == nil
+    test "one_sided_p with zero spread is 0.0 for an all-positive sample, 1.0 otherwise" do
+      assert Stats.paired([1.0, 1.0, 1.0]).p_one_sided == 0.0
+      assert Stats.paired([0.0, 0.0, 0.0]).p_one_sided == 1.0
+      assert Stats.paired([-1.0, -1.0]).p_one_sided == 1.0
+      assert Stats.paired([1.0]).p_one_sided == nil
+    end
+
+    test "t-distribution summary uses n - 1 degrees of freedom" do
+      xs = [0.5, -0.2, 0.9, 0.1, 0.4, 0.3]
+      s = Stats.summary(xs, level: :p90, distribution: :t)
+      q = Stats.t_quantile(0.90, 5)
+      assert close?(s.q, q, 1.0e-9)
+      assert close?(s.lcb, Stats.mean(xs) - q * Stats.sd(xs) / :math.sqrt(6), 1.0e-9)
+      assert %{lcb: nil, q: nil} = Stats.summary([1.0], distribution: :t)
+    end
+
+    test "bootstrap labels the alpha it used" do
+      assert %{alpha: 0.025} = Stats.bootstrap_mean([0.1, 0.2, 0.3], resamples: 200, alpha: 0.025)
+      assert %{alpha: 0.10, lcb: nil} = Stats.bootstrap_mean([0.1])
     end
 
     test "exact sign test" do
