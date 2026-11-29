@@ -180,6 +180,21 @@ defmodule TrackExperiment do
     exp |> list_snapshots(Keyword.put(opts, :limit, 1)) |> List.first()
   end
 
+  @doc """
+  The newest snapshot of each of `experiment_ids`, as
+  `%{experiment_id => %Snapshot{}}` (experiments with none are absent).
+  One query, for list pages.
+  """
+  def latest_snapshots(experiment_ids, opts \\ []) when is_list(experiment_ids) do
+    from(s in Snapshot,
+      where: s.experiment_id in ^experiment_ids,
+      distinct: s.experiment_id,
+      order_by: [asc: s.experiment_id, desc: s.computed_at]
+    )
+    |> repo(opts).all()
+    |> Map.new(&{&1.experiment_id, &1})
+  end
+
   @doc "Events of an experiment, newest first."
   def list_events(%Experiment{id: id}, opts \\ []) do
     Event
