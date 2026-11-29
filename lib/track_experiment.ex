@@ -62,6 +62,8 @@ defmodule TrackExperiment do
 
   import Ecto.Query
 
+  require Logger
+
   alias Ecto.Multi
   alias TrackExperiment.{Analysis, Health, Sessions}
   alias TrackExperiment.Schemas.{Arm, Candidate, Event, Experiment, Snapshot, Tag}
@@ -763,6 +765,57 @@ defmodule TrackExperiment do
         {:error, _step, reason, _} -> {:error, reason}
       end
     end
+  end
+
+  @doc """
+  Snapshot every running and ready experiment — the body of a host's
+  daily job. Each experiment is snapshotted on its own: a failure (or a
+  raise, or an exit) is logged and counted, never stops the rest.
+
+  `opts` are passed to `snapshot/2` (`:until`, `:adapter_opts`,
+  `:outcomes`, `:repo`, `:actor`); `:until` defaults to `:last_closed`
+  as usual. Returns
+
+      %{ok: [slug], skipped: [{slug, :snapshot_in_progress}], failed: [{slug, reason}]}
+
+  where `skipped` means another snapshot of that experiment was stored at
+  the same moment (it did get a readout this round). Don't retry the job
+  as a whole: a retry would store a second snapshot for every experiment
+  this run already wrote.
+  """
+  def snapshot_all(opts \\ []) do
+    [status: Experiment.active_statuses()]
+    |> list_experiments(opts)
+    |> Enum.reduce(%{ok: [], skipped: [], failed: []}, fn exp, acc ->
+      case safe_snapshot(exp, opts) do
+        :ok -> Map.update!(acc, :ok, &[exp.slug | &1])
+        {:skipped, reason} -> Map.update!(acc, :skipped, &[{exp.slug, reason} | &1])
+        {:failed, reason} -> Map.update!(acc, :failed, &[{exp.slug, reason} | &1])
+      end
+    end)
+    |> Map.new(fn {k, v} -> {k, Enum.reverse(v)} end)
+  end
+
+  defp safe_snapshot(exp, opts) do
+    case snapshot(exp, opts) do
+      {:ok, _} ->
+        :ok
+
+      {:error, :snapshot_in_progress} ->
+        {:skipped, :snapshot_in_progress}
+
+      {:error, reason} ->
+        Logger.warning("TrackExperiment.snapshot_all: #{exp.slug} failed: #{inspect(reason)}")
+        {:failed, reason}
+    end
+  rescue
+    e ->
+      Logger.error("TrackExperiment.snapshot_all: #{exp.slug} raised: #{Exception.message(e)}")
+      {:failed, {:raised, Exception.message(e)}}
+  catch
+    :exit, reason ->
+      Logger.error("TrackExperiment.snapshot_all: #{exp.slug} exited: #{inspect(reason)}")
+      {:failed, {:exit, reason}}
   end
 
   defp status_in(%Experiment{status: s}, allowed) do
