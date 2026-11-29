@@ -8,6 +8,10 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     import TrackExperiment.Web.Components
 
+    alias TrackExperiment.Web
+
+    on_mount {TrackExperiment.Web, :require_scope}
+
     @impl true
     def mount(_params, _session, socket) do
       {:ok,
@@ -16,7 +20,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     @impl true
     def handle_params(_params, uri, socket) do
-      {:noreply, assign(socket, base: TrackExperiment.Web.base_path(uri, :learnings))}
+      {:noreply, assign(socket, base: Web.base_path(uri, :learnings))}
     end
 
     @impl true
@@ -29,7 +33,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       ~H"""
       <.page flash={@flash} current_scope={assigns[:current_scope]}>
         <div class="space-y-4">
-          <.link navigate={@base} class="text-xs uppercase tracking-wider text-base-content/60 hover:text-primary">
+          <.link navigate={Web.href(@base)} class="text-xs uppercase tracking-wider text-base-content/60 hover:text-primary">
             ← Experiments
           </.link>
           <div class="flex flex-wrap items-end justify-between gap-3">
@@ -39,7 +43,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                 The rule each concluded experiment left behind. {length(@learnings)} recorded.
               </p>
             </div>
-            <form phx-change="filter" phx-submit="filter">
+            <form id="learnings-filter" phx-change="filter" phx-submit="filter">
               <input
                 type="search"
                 name="q"
@@ -61,7 +65,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
               <p class="border-l-2 border-primary pl-3 text-base">{e.learning}</p>
               <div class="mt-2 flex flex-wrap items-center gap-2 pl-3 text-xs">
                 <.outcome_badge outcome={e.outcome} />
-                <.link navigate={@base <> "/" <> e.slug} class="hover:text-primary">{e.title}</.link>
+                <.link navigate={Web.href(@base, e.slug)} class="hover:text-primary">{e.title}</.link>
                 <span class="font-data text-[11px] text-base-content/50">{date(e.concluded_at)}</span>
                 <span :for={t <- e.tags} class="font-data text-[11px] text-secondary">#{t.name}</span>
               </div>

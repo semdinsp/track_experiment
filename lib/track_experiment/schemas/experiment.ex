@@ -46,6 +46,9 @@ defmodule TrackExperiment.Schemas.Experiment do
 
   @locked_fields ~w(slug objective hypothesis kind compare_from)a
 
+  # Path segments the UI mounts next to `/:slug`.
+  @reserved_slugs ~w(learnings)
+
   schema "experiments" do
     field :slug, :string
     field :title, :string
@@ -167,6 +170,7 @@ defmodule TrackExperiment.Schemas.Experiment do
         :error -> []
       end
     end)
+    |> validate_exclusion(:slug, @reserved_slugs, message: "is reserved by the experiment pages")
     |> validate_inclusion(:kind, @kinds)
     |> unique_constraint(:slug)
   end

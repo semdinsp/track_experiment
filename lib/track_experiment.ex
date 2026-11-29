@@ -181,18 +181,28 @@ defmodule TrackExperiment do
   end
 
   @doc """
-  The newest snapshot of each of `experiment_ids`, as
-  `%{experiment_id => %Snapshot{}}` (experiments with none are absent).
-  One query, for list pages.
+  A small summary of the newest snapshot of each of `experiment_ids`:
+  `%{experiment_id => %{computed_at, sessions, ready, decision_counts}}`
+  (experiments with no snapshot are absent). One query that reads only
+  those fields out of the report, for list pages. `decision_counts` is
+  `nil` for snapshots stored before it was recorded.
   """
-  def latest_snapshots(experiment_ids, opts \\ []) when is_list(experiment_ids) do
+  def latest_snapshot_summaries(experiment_ids, opts \\ []) when is_list(experiment_ids) do
     from(s in Snapshot,
       where: s.experiment_id in ^experiment_ids,
       distinct: s.experiment_id,
-      order_by: [asc: s.experiment_id, desc: s.computed_at]
+      order_by: [asc: s.experiment_id, desc: s.computed_at],
+      select:
+        {s.experiment_id,
+         %{
+           computed_at: s.computed_at,
+           sessions: s.sessions,
+           ready: s.ready,
+           decision_counts: fragment("?->'decision_counts'", s.report)
+         }}
     )
     |> repo(opts).all()
-    |> Map.new(&{&1.experiment_id, &1})
+    |> Map.new()
   end
 
   @doc "Events of an experiment, newest first."
@@ -269,6 +279,14 @@ defmodule TrackExperiment do
     |> order_by([e], desc_nulls_last: e.concluded_at, desc: e.inserted_at)
     |> preload(:tags)
     |> repo(opts).all()
+  end
+
+  @doc "How many concluded experiments recorded a learning."
+  def learnings_count(opts \\ []) do
+    Experiment
+    |> where([e], e.status == "concluded" and not is_nil(e.learning) and e.learning != "")
+    |> select([e], count(e.id))
+    |> repo(opts).one()
   end
 
   @doc "Counts by status, e.g. for a Settings card: `%{\"running\" => 3, ...}`."

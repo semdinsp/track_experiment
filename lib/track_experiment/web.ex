@@ -67,10 +67,42 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     @doc false
     # The mount path, from the page's own URL — no config to keep in step
-    # with the router.
-    def base_path(uri, :index),
-      do: uri |> URI.parse() |> Map.get(:path) |> String.trim_trailing("/")
+    # with the router. A root mount is "" so links never become "//slug".
+    def base_path(uri, kind) do
+      path = uri |> URI.parse() |> Map.get(:path) |> Kernel.||("/") |> String.trim_trailing("/")
 
-    def base_path(uri, _sub), do: uri |> URI.parse() |> Map.get(:path) |> Path.dirname()
+      base = if kind == :index, do: path, else: Path.dirname(path)
+      if base in ["/", "."], do: "", else: base
+    end
+
+    @doc false
+    # A link under the mount: href(base) is the list, href(base, "x") is base/x.
+    def href(base, rest \\ nil)
+    def href("", nil), do: "/"
+    def href(base, nil), do: base
+    def href(base, rest), do: base <> "/" <> rest
+
+    @doc """
+    `on_mount` for the pages: refuses to render without a signed-in user
+    (`current_scope`) unless the host opts out with
+    `config :track_experiment, :web, allow_anonymous: true` (for an app
+    whose UI has no login at all). Mount the routes inside the host's
+    authenticated `live_session` so `current_scope` is set.
+    """
+    def on_mount(:require_scope, _params, _session, socket) do
+      cond do
+        config(:allow_anonymous) == true ->
+          {:cont, socket}
+
+        socket.assigns[:current_scope] != nil ->
+          {:cont, socket}
+
+        true ->
+          {:halt,
+           socket
+           |> Phoenix.LiveView.put_flash(:error, "Sign in to view experiments.")
+           |> Phoenix.LiveView.redirect(to: "/")}
+      end
+    end
   end
 end

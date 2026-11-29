@@ -20,7 +20,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
        socket
        |> assign(assigns)
        |> assign_new(:path, fn -> "/experiments" end)
-       |> assign(counts: counts, learnings: length(TrackExperiment.learnings()))}
+       |> assign(counts: counts, learnings: TrackExperiment.learnings_count())}
     end
 
     @impl true

@@ -112,6 +112,8 @@ defmodule TrackExperiment.Analysis do
       groups: Enum.map(groups, &Map.drop(&1, [:diffs, :closes_by_date])),
       screen: screen,
       unmatched_runs: length(unmatched),
+      # Judged items by decision, so list pages needn't load the report.
+      decision_counts: judged |> Enum.frequencies_by(& &1.decision),
       ready: ready,
       sessions: judged |> Enum.map(& &1.common_sessions) |> Enum.min(fn -> 0 end)
     }

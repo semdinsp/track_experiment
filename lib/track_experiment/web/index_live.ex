@@ -6,8 +6,12 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     import TrackExperiment.Web.Components
 
     alias TrackExperiment.Schemas.Experiment
+    alias TrackExperiment.Web
+
+    on_mount {TrackExperiment.Web, :require_scope}
 
     @tabs ["all" | Experiment.statuses()]
+    @list_limit 500
 
     @impl true
     def mount(_params, _session, socket) do
@@ -28,18 +32,20 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           status: if(filters.status == "all", do: nil, else: filters.status),
           search: filters.q,
           kind: filters.kind,
-          tag: filters.tag
+          tag: filters.tag,
+          limit: @list_limit
         )
 
-      snapshots = experiments |> Enum.map(& &1.id) |> TrackExperiment.latest_snapshots()
+      summaries = experiments |> Enum.map(& &1.id) |> TrackExperiment.latest_snapshot_summaries()
 
       {:noreply,
        assign(socket,
-         base: TrackExperiment.Web.base_path(uri, :index),
+         base: Web.base_path(uri, :index),
          filters: filters,
          counts: TrackExperiment.status_counts(),
          experiments: experiments,
-         snapshots: snapshots
+         summaries: summaries,
+         capped: length(experiments) >= @list_limit
        )}
     end
 
@@ -47,20 +53,19 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     def handle_event("filter", params, socket) do
       f = socket.assigns.filters
 
-      query =
-        %{
-          "status" => f.status,
-          "q" => Map.get(params, "q", f.q),
-          "kind" => Map.get(params, "kind", f.kind),
-          "tag" => Map.get(params, "tag", f.tag)
-        }
+      query = %{
+        "status" => f.status,
+        "q" => Map.get(params, "q", f.q),
+        "kind" => Map.get(params, "kind", f.kind),
+        "tag" => Map.get(params, "tag", f.tag)
+      }
 
       {:noreply, push_patch(socket, to: path(socket.assigns.base, query))}
     end
 
     defp path(base, query) do
       query = query |> Enum.reject(fn {_k, v} -> v in [nil, "", "all"] end) |> Map.new()
-      if query == %{}, do: base, else: base <> "?" <> URI.encode_query(query)
+      if query == %{}, do: Web.href(base), else: Web.href(base) <> "?" <> URI.encode_query(query)
     end
 
     defp valid_tab(t) when t in @tabs, do: t
@@ -71,7 +76,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     @impl true
     def render(assigns) do
-      assigns = assign(assigns, tabs: @tabs, kinds: Experiment.kinds())
+      assigns = assign(assigns, tabs: @tabs, kinds: Experiment.kinds(), limit: @list_limit)
 
       ~H"""
       <.page flash={@flash} current_scope={assigns[:current_scope]}>
@@ -84,7 +89,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
               </p>
             </div>
             <.link
-              navigate={@base <> "/learnings"}
+              navigate={Web.href(@base, "learnings")}
               class="border border-primary/40 px-3 py-1.5 text-xs uppercase tracking-wider text-primary hover:bg-primary/10"
             >
               Learnings →
@@ -94,7 +99,14 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           <nav class="flex flex-wrap gap-px border border-base-300 bg-base-300" aria-label="Status">
             <.link
               :for={tab <- @tabs}
-              patch={path(@base, %{"status" => tab, "q" => @filters.q, "kind" => @filters.kind, "tag" => @filters.tag})}
+              patch={
+                path(@base, %{
+                  "status" => tab,
+                  "q" => @filters.q,
+                  "kind" => @filters.kind,
+                  "tag" => @filters.tag
+                })
+              }
               class={[
                 "flex items-center gap-2 px-3 py-1.5 text-xs uppercase tracking-wider",
                 if(@filters.status == tab,
@@ -109,7 +121,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
             </.link>
           </nav>
 
-          <form phx-change="filter" phx-submit="filter" class="flex flex-wrap items-center gap-2">
+          <form id="experiment-filters" phx-change="filter" phx-submit="filter" class="flex flex-wrap items-center gap-2">
             <input
               type="search"
               name="q"
@@ -128,6 +140,10 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
               <option :for={t <- @tags} value={t.name} selected={@filters.tag == t.name}>{t.name}</option>
             </select>
           </form>
+
+          <p :if={@capped} class="text-xs text-warning">
+            Showing the newest {@limit}. Narrow the search or filters to see older ones.
+          </p>
 
           <div class="overflow-x-auto border border-base-300">
             <table class="table table-sm">
@@ -151,7 +167,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                 </tr>
                 <tr :for={e <- @experiments} class="hover:bg-base-200/60">
                   <td class="max-w-md">
-                    <.link navigate={@base <> "/" <> e.slug} class="font-medium hover:text-primary">
+                    <.link navigate={Web.href(@base, e.slug)} class="font-medium hover:text-primary">
                       {e.title}
                     </.link>
                     <div class="font-data text-[11px] text-base-content/50">
@@ -162,8 +178,8 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                   <td class="text-xs uppercase tracking-wide text-base-content/70">{humanize(e.kind)}</td>
                   <td><.status_badge status={e.status} /></td>
                   <td class="text-right font-data">{length(e.arms)}</td>
-                  <td class="text-right font-data">{snapshot_sessions(@snapshots[e.id])}</td>
-                  <td><.readout_summary snapshot={@snapshots[e.id]} /></td>
+                  <td class="text-right font-data">{summary_sessions(@summaries[e.id])}</td>
+                  <td><.readout_summary summary={@summaries[e.id]} /></td>
                   <td><.outcome_badge outcome={e.outcome} /></td>
                   <td class="font-data text-xs text-base-content/60">{date(e.started_at)}</td>
                 </tr>
@@ -175,16 +191,22 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       """
     end
 
-    attr(:snapshot, :any, default: nil)
+    attr :summary, :any, default: nil
 
-    defp readout_summary(%{snapshot: nil} = assigns) do
+    defp readout_summary(%{summary: nil} = assigns) do
       ~H"""
       <span class="text-xs text-base-content/30">no snapshot</span>
       """
     end
 
     defp readout_summary(assigns) do
-      assigns = assign(assigns, :decisions, decision_counts(assigns.snapshot.report))
+      counts =
+        case assigns.summary.decision_counts do
+          m when is_map(m) -> m |> Enum.filter(fn {_d, n} -> is_integer(n) end) |> Enum.sort()
+          _ -> []
+        end
+
+      assigns = assign(assigns, :decisions, counts)
 
       ~H"""
       <div class="flex flex-wrap gap-1">
@@ -194,18 +216,8 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       """
     end
 
-    # Judged items only: groups plus pairs not in a group.
-    defp decision_counts(report) do
-      groups = report["groups"] || []
-      pairs = Enum.reject(report["pairs"] || [], & &1["informational"])
-
-      (groups ++ pairs)
-      |> Enum.frequencies_by(& &1["decision"])
-      |> Enum.sort_by(fn {d, _} -> d end)
-    end
-
-    defp snapshot_sessions(nil), do: "—"
-    defp snapshot_sessions(s), do: fmt(s.sessions)
+    defp summary_sessions(nil), do: "—"
+    defp summary_sessions(s), do: fmt(s.sessions)
 
     defp tab_count(counts, "all"), do: counts |> Map.values() |> Enum.sum()
     defp tab_count(counts, tab), do: Map.get(counts, tab, 0)

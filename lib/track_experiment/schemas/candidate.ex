@@ -43,10 +43,24 @@ defmodule TrackExperiment.Schemas.Candidate do
   def changeset(candidate \\ %__MODULE__{}, attrs) do
     candidate
     |> cast(attrs, ~w(label symbols group subject results verdict strategy_version_id notes)a)
+    |> nil_to_default(:symbols, [])
+    |> nil_to_default(:results, %{})
     |> validate_required([:label])
     |> validate_inclusion(:verdict, @verdicts)
+    |> validate_change(:results, fn :results, results ->
+      if Enum.all?(results, fn {k, v} -> is_binary(k) and is_map(v) end),
+        do: [],
+        else: [results: "must map each window name to a result map"]
+    end)
+    |> validate_change(:symbols, fn :symbols, symbols ->
+      if is_list(symbols), do: [], else: [symbols: "must be a list"]
+    end)
     |> unique_constraint([:experiment_id, :label],
       message: "is already a candidate in this experiment"
     )
+  end
+
+  defp nil_to_default(cs, field, default) do
+    if get_field(cs, field) == nil, do: put_change(cs, field, default), else: cs
   end
 end
