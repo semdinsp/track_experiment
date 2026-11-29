@@ -1,0 +1,309 @@
+defmodule TrackExperiment.Web.PagesTest do
+  use TrackExperiment.ConnCase, async: false
+
+  @adapter TrackExperiment.FakeOutcomes
+  @opts [outcomes: @adapter, until: ~D[2030-01-01]]
+
+  defp day(n), do: Date.add(~D[2026-11-30], n)
+
+  defp series(vid, base, sessions) do
+    for n <- 0..(sessions - 1),
+        do: %{version_id: vid, session_date: day(n), value: base + rem(n * 7, 5) / 100}
+  end
+
+  defp experiment(attrs \\ %{}) do
+    {a, b} = {uuid(), uuid()}
+
+    {:ok, exp} =
+      TrackExperiment.create_experiment(
+        Map.merge(
+          %{
+            slug: "ui-#{System.unique_integer([:positive])}",
+            title: "Stop sizing A/B",
+            kind: "paired_ab",
+            objective: "Find a better stop",
+            hypothesis: "A wider stop raises session R",
+            compare_from: day(0),
+            analysis_spec: %{min_sessions: 5, decision_looks: [5, 10]},
+            tags: ["stops"],
+            arms: [
+              %{label: "A", role: "control", strategy_version_id: a},
+              %{
+                label: "B",
+                role: "treatment",
+                control: "A",
+                strategy_version_id: b,
+                change_description: "SL50"
+              }
+            ]
+          },
+          attrs
+        )
+      )
+
+    {exp, a, b}
+  end
+
+  defp running_with_snapshots(n_snapshots \\ 2) do
+    {exp, a, b} = experiment()
+    {:ok, exp} = TrackExperiment.start(exp)
+
+    for k <- 1..n_snapshots do
+      runs = series(a, 0.1, 3 * k) ++ series(b, 0.3, 3 * k)
+      {:ok, _} = TrackExperiment.snapshot(exp, @opts ++ [adapter_opts: %{runs: runs}])
+    end
+
+    {TrackExperiment.get_experiment!(exp.id), a, b}
+  end
+
+  # Make the configured adapter the fake for UI-triggered readouts.
+  defp with_adapter(_ctx) do
+    Application.put_env(:track_experiment, :outcomes, @adapter)
+    on_exit(fn -> Application.delete_env(:track_experiment, :outcomes) end)
+    :ok
+  end
+
+  describe "index" do
+    test "lists experiments inside the host layout, with status tabs and counts", %{conn: conn} do
+      {draft, _, _} = experiment(%{title: "Cooldown draft"})
+      {running, _, _} = running_with_snapshots(1)
+
+      {:ok, view, html} = live(conn, "/experiments")
+      assert html =~ ~s(id="host-layout")
+      assert has_element?(view, "a[href='/experiments/#{draft.slug}']", "Cooldown draft")
+      assert has_element?(view, "a[href='/experiments/#{running.slug}']")
+      assert has_element?(view, "nav a", "running")
+
+      view |> element("nav a", "running") |> render_click()
+      assert_patch(view, "/experiments?status=running")
+      refute has_element?(view, "a[href='/experiments/#{draft.slug}']")
+      assert has_element?(view, "a[href='/experiments/#{running.slug}']")
+    end
+
+    test "search and tag filters patch the URL", %{conn: conn} do
+      experiment(%{title: "Exit grid", tags: ["exits"]})
+      experiment(%{title: "Pool screen", tags: ["pools"]})
+
+      {:ok, view, _} = live(conn, "/experiments")
+      view |> form("form", %{q: "grid"}) |> render_change()
+      assert_patch(view, "/experiments?q=grid")
+      assert render(view) =~ "Exit grid"
+      refute render(view) =~ "Pool screen"
+
+      {:ok, view, _} = live(conn, "/experiments?tag=pools")
+      assert render(view) =~ "Pool screen"
+      refute render(view) =~ "Exit grid"
+    end
+
+    test "shows the latest readout's decisions and an empty state", %{conn: conn} do
+      {:ok, view, _} = live(conn, "/experiments")
+      assert render(view) =~ "No experiments match"
+
+      running_with_snapshots(1)
+      {:ok, view, _} = live(conn, "/experiments")
+      assert render(view) =~ "insufficient"
+    end
+  end
+
+  describe "show" do
+    test "renders the pre-registration, decisions, arms, trend and history", %{conn: conn} do
+      {exp, _a, b} = running_with_snapshots(3)
+      {:ok, view, html} = live(conn, "/experiments/#{exp.slug}")
+
+      assert html =~ "Stop sizing A/B"
+      assert html =~ "A wider stop raises session R"
+      assert html =~ "locked"
+      assert html =~ "5 → 10 sessions"
+      # Decisions table: B vs A at look 1/2 (9 common sessions, first look at 5).
+      assert has_element?(view, "td", "B vs A")
+      assert has_element?(view, "td", "1/2 @ 5")
+      # Arms link to the host's version page.
+      assert has_element?(view, "a[href='/versions/#{b}']")
+      assert html =~ "SL50"
+      # Trend chart from three snapshots.
+      assert has_element?(view, "svg polyline")
+      # Snapshot history has three rows.
+      assert view |> render() |> String.split("Snapshot history") |> List.last() =~ "yes"
+    end
+
+    test "unknown slug redirects to the list with a flash", %{conn: conn} do
+      assert {:error, {:live_redirect, %{to: "/experiments", flash: %{"error" => msg}}}} =
+               live(conn, "/experiments/nope")
+
+      assert msg =~ "No experiment nope"
+    end
+
+    test "the user concludes from the page; the learning is recorded", %{conn: conn} do
+      {exp, a, _} = running_with_snapshots(1)
+      {:ok, view, _} = live(conn, "/experiments/#{exp.slug}")
+
+      view
+      |> form("form[phx-submit=conclude]", %{
+        outcome: "dropped",
+        conclusion: "B no better",
+        learning: "Keep SL10"
+      })
+      |> render_submit()
+
+      exp = TrackExperiment.get_experiment!(exp.id)
+
+      assert {exp.status, exp.outcome, exp.learning, exp.concluded_by} ==
+               {"concluded", "dropped", "Keep SL10", "ui"}
+
+      refute TrackExperiment.protected?(a)
+
+      html = render(view)
+      assert html =~ "Concluded."
+      assert html =~ "Keep SL10"
+      refute has_element?(view, "form[phx-submit=conclude]")
+    end
+
+    test "an agent's proposal can be used as the conclusion", %{conn: conn} do
+      {exp, _, _} = running_with_snapshots(1)
+
+      {:ok, _} =
+        TrackExperiment.propose_conclusion(exp, %{outcome: "dropped", conclusion: "B worse"},
+          actor: "claude"
+        )
+
+      {:ok, view, html} = live(conn, "/experiments/#{exp.slug}")
+      assert html =~ "Proposed conclusion"
+      assert html =~ "claude"
+
+      view |> element("button", "Use as conclusion") |> render_click()
+      assert has_element?(view, "select[name=outcome] option[selected][value=dropped]")
+      assert has_element?(view, "textarea[name=conclusion]", "B worse")
+    end
+
+    test "conclusions use the configured actor", %{conn: conn} do
+      Application.put_env(
+        :track_experiment,
+        :web,
+        Keyword.put(
+          Application.get_env(:track_experiment, :web),
+          :actor,
+          {__MODULE__, :actor_name}
+        )
+      )
+
+      on_exit(fn ->
+        Application.put_env(
+          :track_experiment,
+          :web,
+          Keyword.delete(Application.get_env(:track_experiment, :web), :actor)
+        )
+      end)
+
+      {exp, _, _} = running_with_snapshots(1)
+      {:ok, view, _} = live(conn, "/experiments/#{exp.slug}")
+      view |> form("form[phx-submit=conclude]", %{outcome: "inconclusive"}) |> render_submit()
+      assert TrackExperiment.get_experiment!(exp.id).concluded_by == "scott"
+    end
+
+    test "abort and notes from the page", %{conn: conn} do
+      {exp, _, _} = running_with_snapshots(1)
+      {:ok, view, _} = live(conn, "/experiments/#{exp.slug}")
+
+      view |> form("form[phx-submit=note]", %{message: "contract drift on B"}) |> render_submit()
+      assert render(view) =~ "contract drift on B"
+
+      view |> form("form[phx-submit=abort]", %{reason: "slug typo"}) |> render_submit()
+      assert TrackExperiment.get_experiment!(exp.id).status == "aborted"
+      assert render(view) =~ "Aborted"
+    end
+
+    test "a stale page gets an error, not an overwrite", %{conn: conn} do
+      {exp, _, _} = running_with_snapshots(1)
+      {:ok, view, _} = live(conn, "/experiments/#{exp.slug}")
+      {:ok, _} = TrackExperiment.conclude(exp, %{outcome: "adopted"}, actor: "other tab")
+
+      view |> form("form[phx-submit=conclude]", %{outcome: "dropped"}) |> render_submit()
+      assert render(view) =~ "Not allowed while the experiment is concluded"
+      assert TrackExperiment.get_experiment!(exp.id).outcome == "adopted"
+    end
+
+    test "start a draft from the page", %{conn: conn} do
+      {exp, _, _} = experiment()
+      {:ok, view, html} = live(conn, "/experiments/#{exp.slug}")
+      refute html =~ "· locked"
+      view |> element("button", "Start") |> render_click()
+      assert TrackExperiment.get_experiment!(exp.id).status == "running"
+      assert render(view) =~ "pre-registration is now locked"
+    end
+  end
+
+  describe "show with a configured adapter" do
+    setup :with_adapter
+
+    test "take snapshot and preview run asynchronously", %{conn: conn} do
+      {exp, _, _} = experiment()
+      {:ok, exp} = TrackExperiment.start(exp)
+      {:ok, view, _} = live(conn, "/experiments/#{exp.slug}")
+
+      view |> element("button", "Take snapshot") |> render_click()
+      assert render_async(view) =~ "Snapshot stored."
+      assert length(TrackExperiment.list_snapshots(exp)) == 1
+
+      view |> element("button", "Preview now") |> render_click()
+      assert render_async(view) =~ "live preview — not stored"
+      assert length(TrackExperiment.list_snapshots(exp)) == 1
+    end
+  end
+
+  describe "learnings" do
+    test "lists and filters learnings, linking back to experiments", %{conn: conn} do
+      for {slug, learning} <- [
+            {"l-1", "Compare exits on bps, not R"},
+            {"l-2", "No regime gating"}
+          ] do
+        {:ok, _} =
+          TrackExperiment.import_experiment(%{
+            slug: slug,
+            title: slug,
+            kind: "observational",
+            status: "concluded",
+            outcome: "dropped",
+            learning: learning,
+            concluded_at: ~U[2026-11-01 00:00:00Z]
+          })
+      end
+
+      {:ok, view, html} = live(conn, "/experiments/learnings")
+      assert html =~ "Compare exits on bps, not R"
+      assert html =~ "No regime gating"
+      assert has_element?(view, "a[href='/experiments/l-1']")
+
+      view |> form("form", %{q: "regime"}) |> render_change()
+      refute render(view) =~ "Compare exits"
+      assert render(view) =~ "No regime gating"
+    end
+  end
+
+  describe "embeds" do
+    test "the Settings card shows counts and the ready nudge", %{conn: conn} do
+      {exp, a, b} = experiment()
+      {:ok, exp} = TrackExperiment.start(exp)
+
+      {:ok, _} =
+        TrackExperiment.snapshot(
+          exp,
+          @opts ++ [adapter_opts: %{runs: series(a, 0.1, 6) ++ series(b, 0.3, 6)}]
+        )
+
+      {:ok, view, _} = live(conn, "/host")
+      assert has_element?(view, "a[href='/experiments?status=ready']", "1")
+      assert render(view) =~ "1 ready to decide"
+    end
+
+    test "the version badge lists the version's experiments", %{conn: conn} do
+      {exp, a, _} = experiment()
+      {:ok, view, _} = live(conn, "/host?version_id=#{a}")
+      assert has_element?(view, "a[href='/experiments/#{exp.slug}']", "control")
+
+      {:ok, view, _} = live(conn, "/host?version_id=#{uuid()}")
+      refute render(view) =~ "In experiments"
+    end
+  end
+
+  def actor_name(_assigns), do: "scott"
+end
