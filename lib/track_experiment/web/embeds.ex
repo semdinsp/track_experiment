@@ -50,6 +50,12 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       * `path` (default `"/experiments"`) — must match the router mount.
       * `show_title` (default `true`) — set `false` when the host wraps it
         in its own section heading, so it matches sibling sections.
+      * `show_open_link` (default `true`) — set `false` when the host draws
+        its own "Open experiments" button; the card then shows no link of
+        its own (the status tiles still link to the filtered list).
+
+    The footer row appears only when it has something to show: the
+    "N ready to decide" note and/or the card's open link.
 
     If experiments can't be read it shows a muted "unavailable" note
     instead of failing the host page.
@@ -65,6 +71,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
         |> assign(assigns)
         |> assign_new(:path, fn -> "/experiments" end)
         |> assign_new(:show_title, fn -> true end)
+        |> assign_new(:show_open_link, fn -> true end)
         |> Embed.load(:card, fn ->
           %{counts: TrackExperiment.status_counts(), learnings: TrackExperiment.learnings_count()}
         end)
@@ -83,23 +90,34 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           <h2 class="text-xs font-semibold uppercase tracking-wider text-base-content/70">
             Experiments
           </h2>
-          <.link navigate={@path} class="text-xs uppercase tracking-wider text-primary hover:underline">
+          <.link
+            :if={@show_open_link}
+            navigate={@path}
+            class="text-xs uppercase tracking-wider text-primary hover:underline"
+          >
             Open →
           </.link>
         </header>
         <p :if={@data == :error} class="px-3 py-2 text-xs text-base-content/40">
           Experiments unavailable right now.
         </p>
-        <.card_body :if={@data != :error} path={@path} data={elem(@data, 1)} show_title={@show_title} />
+        <.card_body
+          :if={@data != :error}
+          path={@path}
+          data={elem(@data, 1)}
+          footer_link={@show_open_link and not @show_title}
+        />
       </section>
       """
     end
 
     attr :path, :string, required: true
     attr :data, :map, required: true
-    attr :show_title, :boolean, required: true
+    attr :footer_link, :boolean, required: true
 
     defp card_body(assigns) do
+      assigns = assign(assigns, :ready, Map.get(assigns.data.counts, "ready", 0))
+
       ~H"""
       <div class="grid grid-cols-3 gap-px bg-base-300 sm:grid-cols-6">
         <.link
@@ -117,12 +135,13 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           <div class="font-data text-lg">{@data.learnings}</div>
         </.link>
       </div>
-      <div class="flex items-center justify-between border-t border-base-300 px-3 py-1.5 text-xs">
-        <span :if={Map.get(@data.counts, "ready", 0) > 0} class="text-info">
-          {Map.get(@data.counts, "ready", 0)} ready to decide.
-        </span>
-        <span :if={Map.get(@data.counts, "ready", 0) == 0}></span>
-        <.link :if={!@show_title} navigate={@path} class="uppercase tracking-wider text-primary hover:underline">
+      <div
+        :if={@ready > 0 or @footer_link}
+        class="flex items-center justify-between border-t border-base-300 px-3 py-1.5 text-xs"
+      >
+        <span :if={@ready > 0} class="text-info">{@ready} ready to decide.</span>
+        <span :if={@ready == 0}></span>
+        <.link :if={@footer_link} navigate={@path} class="uppercase tracking-wider text-primary hover:underline">
           Open experiments →
         </.link>
       </div>

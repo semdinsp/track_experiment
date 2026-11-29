@@ -548,5 +548,53 @@ defmodule TrackExperiment.Web.PagesTest do
     end
   end
 
+  describe "ExperimentsCard show_open_link" do
+    test "false hides every card link to the list; the footer drops when empty" do
+      html =
+        render_component(TrackExperiment.Web.ExperimentsCard,
+          id: "c",
+          show_title: false,
+          show_open_link: false
+        )
+
+      refute html =~ "Open experiments"
+      refute html =~ ~s(href="/experiments")
+      refute html =~ "ready to decide"
+      refute html =~ "border-t"
+      # Status tiles still link to the filtered list.
+      assert html =~ ~s(href="/experiments?status=running")
+
+      with_title =
+        render_component(TrackExperiment.Web.ExperimentsCard, id: "c2", show_open_link: false)
+
+      assert with_title =~ "<h2"
+      refute with_title =~ "Open →"
+    end
+
+    test "false keeps the ready-to-decide note" do
+      {exp, a, b} = experiment()
+      {:ok, exp} = TrackExperiment.start(exp)
+      runs = series(a, 0.1, 6) ++ series(b, 0.3, 6)
+      {:ok, _} = TrackExperiment.snapshot(exp, @opts ++ [adapter_opts: %{runs: runs}])
+
+      html =
+        render_component(TrackExperiment.Web.ExperimentsCard,
+          id: "c",
+          show_title: false,
+          show_open_link: false
+        )
+
+      assert html =~ "1 ready to decide."
+      refute html =~ "Open experiments"
+    end
+
+    test "defaults are unchanged: header link, or footer link without a title" do
+      assert render_component(TrackExperiment.Web.ExperimentsCard, id: "c") =~ "Open →"
+
+      assert render_component(TrackExperiment.Web.ExperimentsCard, id: "c2", show_title: false) =~
+               "Open experiments →"
+    end
+  end
+
   def actor_name(_assigns), do: "scott"
 end
