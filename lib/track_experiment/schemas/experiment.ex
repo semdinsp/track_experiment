@@ -92,6 +92,16 @@ defmodule TrackExperiment.Schemas.Experiment do
     timestamps()
   end
 
+  @uuid_re ~r/\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z/
+
+  @doc """
+  Whether `s` is a UUID in its 36-character text form. (Not
+  `Ecto.UUID.cast/1`, which also accepts any 16-byte binary — i.e. any
+  16-character slug.)
+  """
+  def uuid_string?(s) when is_binary(s), do: Regex.match?(@uuid_re, s)
+  def uuid_string?(_), do: false
+
   def kinds, do: @kinds
   def statuses, do: @statuses
   def outcomes, do: @outcomes
@@ -165,10 +175,9 @@ defmodule TrackExperiment.Schemas.Experiment do
     )
     |> validate_length(:slug, max: 120)
     |> validate_change(:slug, fn :slug, slug ->
-      case Ecto.UUID.cast(slug) do
-        {:ok, _} -> [slug: "can't look like a UUID (ids and slugs share one lookup)"]
-        :error -> []
-      end
+      if uuid_string?(slug),
+        do: [slug: "can't look like a UUID (ids and slugs share one lookup)"],
+        else: []
     end)
     |> validate_exclusion(:slug, @reserved_slugs, message: "is reserved by the experiment pages")
     |> validate_inclusion(:kind, @kinds)

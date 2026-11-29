@@ -813,4 +813,27 @@ defmodule TrackExperiment.RegressionsTest do
       assert explicit.window.until == ~D[2026-12-10]
     end
   end
+
+  describe "16-byte slugs (options-sim report)" do
+    test "a 16-character slug is valid and found by slug, not mistaken for a raw UUID" do
+      slug = "lcr-aborted-3714"
+      assert byte_size(slug) == 16
+
+      {:ok, exp} =
+        TrackExperiment.create_experiment(%{slug: slug, title: "t", kind: "observational"})
+
+      assert TrackExperiment.get_experiment(slug).id == exp.id
+      assert TrackExperiment.get_experiment(exp.id).slug == slug
+      assert TrackExperiment.get_experiment(String.upcase(exp.id)).slug == slug
+    end
+
+    test "only the 36-character UUID text form is UUID-shaped" do
+      alias TrackExperiment.Schemas.Experiment
+      assert Experiment.uuid_string?(uuid())
+      assert Experiment.uuid_string?(String.upcase(uuid()))
+      refute Experiment.uuid_string?("lcr-aborted-3714")
+      refute Experiment.uuid_string?(:binary.copy(<<0>>, 16))
+      refute Experiment.uuid_string?(nil)
+    end
+  end
 end

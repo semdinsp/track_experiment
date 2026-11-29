@@ -147,15 +147,11 @@ defmodule TrackExperiment do
   @doc "An experiment by id or slug, with arms, tags and candidates; `nil` if none."
   def get_experiment(id_or_slug, opts \\ []) do
     query =
-      case Ecto.UUID.cast(id_or_slug) do
-        {:ok, uuid} ->
-          where(Experiment, [e], e.id == ^uuid)
-
-        :error ->
-          where(Experiment, [e], e.slug == ^id_or_slug)
-          # (Slugs can't look like UUIDs — the changeset refuses them — so
-          # this lookup is unambiguous.)
-      end
+      if Experiment.uuid_string?(id_or_slug),
+        do: where(Experiment, [e], e.id == ^String.downcase(id_or_slug)),
+        # Slugs can't be UUID-shaped (the changeset refuses them), so this
+        # lookup is unambiguous.
+        else: where(Experiment, [e], e.slug == ^id_or_slug)
 
     query |> preload(^@preloads) |> repo(opts).one()
   end
