@@ -19,6 +19,7 @@ defmodule TrackExperiment.ConnCase do
       Ecto.Adapters.SQL.Sandbox.start_owner!(TrackExperiment.TestRepo, shared: not tags[:async])
 
     on_exit(fn -> Ecto.Adapters.SQL.Sandbox.stop_owner(pid) end)
-    {:ok, conn: Phoenix.ConnTest.build_conn() |> Plug.Test.init_test_session(%{})}
+    session = if tags[:anonymous], do: %{}, else: %{"user_email" => "tester@example.com"}
+    {:ok, conn: Phoenix.ConnTest.build_conn() |> Plug.Test.init_test_session(session)}
   end
 end

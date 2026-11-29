@@ -44,7 +44,7 @@ defmodule TrackExperiment.Web.PagesTest do
     {exp, a, b}
   end
 
-  defp running_with_snapshots(n_snapshots \\ 2) do
+  defp running_with_snapshots(n_snapshots) do
     {exp, a, b} = experiment()
     {:ok, exp} = TrackExperiment.start(exp)
 
@@ -148,7 +148,7 @@ defmodule TrackExperiment.Web.PagesTest do
       exp = TrackExperiment.get_experiment!(exp.id)
 
       assert {exp.status, exp.outcome, exp.learning, exp.concluded_by} ==
-               {"concluded", "dropped", "Keep SL10", "ui"}
+               {"concluded", "dropped", "Keep SL10", "tester@example.com"}
 
       refute TrackExperiment.protected?(a)
 
@@ -302,6 +302,175 @@ defmodule TrackExperiment.Web.PagesTest do
 
       {:ok, view, _} = live(conn, "/host?version_id=#{uuid()}")
       refute render(view) =~ "In experiments"
+    end
+  end
+
+  describe "auth" do
+    @tag :anonymous
+    test "pages refuse an anonymous viewer by default", %{conn: conn} do
+      assert {:error,
+              {:redirect, %{to: "/", flash: %{"error" => "Sign in to view experiments."}}}} =
+               live(conn, "/experiments")
+    end
+
+    @tag :anonymous
+    test "allow_anonymous opts a login-less host in; the actor is then \"ui\"", %{conn: conn} do
+      web = Application.get_env(:track_experiment, :web)
+      Application.put_env(:track_experiment, :web, Keyword.put(web, :allow_anonymous, true))
+      on_exit(fn -> Application.put_env(:track_experiment, :web, web) end)
+
+      {exp, _, _} = running_with_snapshots(1)
+      {:ok, view, _} = live(conn, "/experiments/#{exp.slug}")
+      view |> form("#conclude-form", %{outcome: "inconclusive"}) |> render_submit()
+      assert TrackExperiment.get_experiment!(exp.id).concluded_by == "ui"
+    end
+  end
+
+  describe "robustness" do
+    test "legacy or malformed stored data renders instead of crashing", %{conn: conn} do
+      {:ok, exp} =
+        TrackExperiment.create_experiment(%{
+          slug: "legacy",
+          title: "Legacy screen",
+          kind: "screen"
+        })
+
+      {:ok, exp} = TrackExperiment.start(exp)
+      {:ok, cand} = TrackExperiment.add_candidate(exp, %{label: "X/Y"})
+
+      # Rows written before validation existed, bypassing the changeset.
+      cand
+      |> Ecto.Changeset.change(results: %{"screen" => true, "confirm" => 1})
+      |> TestRepo.update!()
+
+      TestRepo.insert!(%TrackExperiment.Schemas.Snapshot{
+        experiment_id: exp.id,
+        computed_at: DateTime.utc_now(),
+        report: %{
+          "pairs" => [%{"treatment" => "B", "look" => %{"number" => 2}}, "junk"],
+          "groups" => nil,
+          "health" => [%{"code" => "no_trades"}, 7],
+          "screen" => %{"luck" => nil},
+          "arms" => "nope"
+        }
+      })
+
+      {:ok, _view, html} = live(conn, "/experiments/legacy")
+      assert html =~ "Legacy screen"
+      assert html =~ "B vs —"
+      assert html =~ "X/Y"
+    end
+
+    test "new candidate results must be maps per window" do
+      {:ok, exp} = TrackExperiment.create_experiment(%{slug: "scr-v", title: "s", kind: "screen"})
+
+      assert {:error, cs} =
+               TrackExperiment.add_candidate(exp, %{label: "A/B", results: %{"screen" => true}})
+
+      assert %{results: _} = TrackExperiment.DataCase.errors_on(cs)
+      assert {:ok, c} = TrackExperiment.add_candidate(exp, %{label: "C/D", symbols: nil})
+      assert c.symbols == []
+    end
+
+    test "an imported experiment with no arms or snapshots renders", %{conn: conn} do
+      {:ok, _} =
+        TrackExperiment.import_experiment(%{
+          slug: "imp",
+          title: "Old exit test",
+          kind: "grid",
+          status: "concluded",
+          outcome: "no_difference",
+          conclusion: "All arms −7 bps net"
+        })
+
+      {:ok, _view, html} = live(conn, "/experiments/imp")
+      assert html =~ "imported"
+      assert html =~ "All arms −7 bps net"
+      assert html =~ "No readout yet"
+    end
+
+    test "group decisions show with members as informational", %{conn: conn} do
+      {a, b, c} = {uuid(), uuid(), uuid()}
+
+      {:ok, exp} =
+        TrackExperiment.create_experiment(%{
+          slug: "grid-ui",
+          title: "Grid",
+          kind: "grid",
+          compare_from: day(0),
+          analysis_spec: %{min_sessions: 5},
+          arms: [
+            %{label: "P", role: "control", strategy_version_id: a},
+            %{
+              label: "tp@1",
+              role: "treatment",
+              control: "P",
+              group: "tp",
+              strategy_version_id: b
+            },
+            %{label: "tp@2", role: "treatment", control: "P", group: "tp", strategy_version_id: c}
+          ]
+        })
+
+      {:ok, exp} = TrackExperiment.start(exp)
+      runs = series(a, 0.1, 6) ++ series(b, 0.3, 6) ++ series(c, 0.3, 6)
+      {:ok, _} = TrackExperiment.snapshot(exp, @opts ++ [adapter_opts: %{runs: runs}])
+
+      {:ok, view, html} = live(conn, "/experiments/grid-ui")
+      assert html =~ "tp (2 pairs)"
+      assert has_element?(view, "details summary", "Group members (2)")
+    end
+
+    test "stored text is escaped", %{conn: conn} do
+      {exp, _, _} = running_with_snapshots(1)
+      {:ok, _} = TrackExperiment.note(exp, "<script>alert(1)</script>")
+      {:ok, _view, html} = live(conn, "/experiments/#{exp.slug}")
+      refute html =~ "<script>alert(1)</script>"
+      assert html =~ "&lt;script&gt;"
+    end
+
+    test "a trailing slash keeps links pointing at the list", %{conn: conn} do
+      {exp, _, _} = running_with_snapshots(1)
+      {:ok, view, _} = live(conn, "/experiments/#{exp.slug}/")
+      assert has_element?(view, "a[href='/experiments']", "Experiments")
+    end
+
+    test "base paths and hrefs for nested, trailing and root mounts" do
+      alias TrackExperiment.Web
+      assert Web.base_path("http://x/experiments/", :index) == "/experiments"
+      assert Web.base_path("http://x/ops/experiments/a.b:c", :show) == "/ops/experiments"
+      assert Web.base_path("http://x/experiments/learnings/", :learnings) == "/experiments"
+      assert Web.base_path("http://x/slug", :show) == ""
+      assert Web.base_path("http://x/", :index) == ""
+      assert Web.href("") == "/"
+      assert Web.href("", "slug") == "/slug"
+      assert Web.href("/experiments", "slug") == "/experiments/slug"
+    end
+
+    test "the slug \"learnings\" is reserved" do
+      assert {:error, cs} =
+               TrackExperiment.create_experiment(%{
+                 slug: "learnings",
+                 title: "t",
+                 kind: "observational"
+               })
+
+      assert TrackExperiment.DataCase.errors_on(cs).slug
+    end
+  end
+
+  describe "async guards" do
+    setup :with_adapter
+
+    test "a double click stores one snapshot", %{conn: conn} do
+      {exp, _, _} = experiment()
+      {:ok, exp} = TrackExperiment.start(exp)
+      {:ok, view, _} = live(conn, "/experiments/#{exp.slug}")
+
+      render_click(view, "snapshot", %{})
+      render_click(view, "snapshot", %{})
+      render_async(view)
+      assert length(TrackExperiment.list_snapshots(exp)) == 1
     end
   end
 

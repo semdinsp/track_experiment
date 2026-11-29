@@ -48,6 +48,21 @@ defmodule TrackExperiment.TestHostLive do
   end
 end
 
+defmodule TrackExperiment.TestAuth do
+  @moduledoc false
+  # Stands in for a host's UserAuth on_mount: a signed-in user is
+  # `current_scope.user.email` from the session.
+  def on_mount(:assign_scope, _params, session, socket) do
+    scope =
+      case session["user_email"] do
+        nil -> nil
+        email -> %{user: %{email: email}}
+      end
+
+    {:cont, Phoenix.Component.assign(socket, :current_scope, scope)}
+  end
+end
+
 defmodule TrackExperiment.TestRouter do
   @moduledoc false
   use Phoenix.Router
@@ -64,7 +79,7 @@ defmodule TrackExperiment.TestRouter do
   scope "/", TrackExperiment.HostWeb do
     pipe_through :browser
 
-    live_session :host do
+    live_session :host, on_mount: [{TrackExperiment.TestAuth, :assign_scope}] do
       track_experiment_routes("/experiments")
     end
   end
