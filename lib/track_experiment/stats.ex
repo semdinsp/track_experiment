@@ -71,7 +71,8 @@ defmodule TrackExperiment.Stats do
     alpha = Keyword.get(opts, :alpha)
 
     case {dist, alpha} do
-      {:z, nil} -> TradingCore.Stats.z(level)
+      {:z, nil} when level in [:p90, :p95] -> TradingCore.Stats.z(level)
+      {:z, nil} -> normal_quantile(1.0 - level_alpha(level))
       {:z, a} -> normal_quantile(1.0 - a)
       {:t, _} when df < 1 -> nil
       {:t, nil} -> t_quantile(1.0 - level_alpha(level), df)
@@ -79,9 +80,12 @@ defmodule TrackExperiment.Stats do
     end
   end
 
-  @doc "One-sided alpha of a `:p90` / `:p95` level."
+  @doc "One-sided alpha of a `:p90` / `:p95` / `:p975` level."
   def level_alpha(:p90), do: 0.10
   def level_alpha(:p95), do: 0.05
+  # One-sided 97.5% — the lower (and, by symmetry, upper) end of a
+  # two-sided 95% interval.
+  def level_alpha(:p975), do: 0.025
 
   # ── paired / two-sample tests ──────────────────────────────────────
 
@@ -164,11 +168,20 @@ defmodule TrackExperiment.Stats do
   defp safe_diff(_, nil), do: nil
   defp safe_diff(a, b), do: a - b
 
-  @doc "Counts of positive, negative and zero values."
+  @doc """
+  Counts of positive, negative and tied values. A value within
+  `1e-12 × max(1, max |x|)` of zero is a tie: identical trades in two arms
+  give float differences like 1e-17 from summation order, which are not
+  wins or losses.
+  """
+  def sign_counts([]), do: {0, 0, 0}
+
   def sign_counts(xs) do
+    eps = 1.0e-12 * max(1.0, xs |> Enum.map(&abs/1) |> Enum.max())
+
     Enum.reduce(xs, {0, 0, 0}, fn
-      x, {w, l, t} when x > 0 -> {w + 1, l, t}
-      x, {w, l, t} when x < 0 -> {w, l + 1, t}
+      x, {w, l, t} when x > eps -> {w + 1, l, t}
+      x, {w, l, t} when x < -eps -> {w, l + 1, t}
       _, {w, l, t} -> {w, l, t + 1}
     end)
   end

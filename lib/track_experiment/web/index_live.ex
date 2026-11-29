@@ -81,7 +81,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
       assigns = assign(assigns, tabs: @tabs, kinds: Experiment.kinds(), limit: @list_limit)
 
       ~H"""
-      <.page flash={@flash} current_scope={assigns[:current_scope]}>
+      <.page flash={@flash} current_scope={assigns[:current_scope]} host={assigns}>
         <div class="space-y-4">
           <div class="flex flex-wrap items-end justify-between gap-3">
             <div>

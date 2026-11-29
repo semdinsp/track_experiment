@@ -284,17 +284,30 @@ defmodule TrackExperiment.Analysis do
   end
 
   # Full-data description of a %{Date => difference} series.
+  # A series is keyed by session `Date`, or — for a stacked group — by
+  # `{Date, member}` (several observations per session). `common_sessions`
+  # always counts distinct sessions; the statistics use every observation.
   defp describe(diffs, spec) do
     values = ordered(diffs)
 
     %{
-      common_sessions: length(values),
+      common_sessions: diffs |> Map.keys() |> Enum.map(&key_date/1) |> Enum.uniq() |> length(),
       paired: Stats.paired(values, stat_opts(spec)),
       diffs: diffs
     }
   end
 
-  defp ordered(diffs), do: diffs |> Enum.sort_by(&elem(&1, 0), Date) |> Enum.map(&elem(&1, 1))
+  defp ordered(diffs), do: diffs |> sorted_keys() |> Enum.map(&Map.fetch!(diffs, &1))
+
+  defp sorted_keys(diffs) do
+    Enum.sort_by(Map.keys(diffs), fn k -> {Date.to_gregorian_days(key_date(k)), key_member(k)} end)
+  end
+
+  defp key_date({%Date{} = d, _member}), do: d
+  defp key_date(%Date{} = d), do: d
+
+  defp key_member({_d, member}), do: member
+  defp key_member(_d), do: ""
 
   # ── groups ─────────────────────────────────────────────────────────
 
@@ -304,16 +317,8 @@ defmodule TrackExperiment.Analysis do
       |> Enum.flat_map(fn m -> Map.to_list(m.diffs) end)
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
-    pooled = Map.new(by_date, fn {date, ds} -> {date, Enum.sum(ds) / length(ds)} end)
     counts = Enum.map(by_date, fn {_date, ds} -> length(ds) end)
-
-    closes_by_date =
-      members
-      |> Enum.flat_map(fn m -> Map.to_list(m.closes_by_date) end)
-      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-      |> Map.new(fn {date, cs} ->
-        {date, Enum.reduce(cs, {0, 0}, fn {tc, cc}, {t, c} -> {t + tc, c + cc} end)}
-      end)
+    {pooled, closes_by_date} = pool(members, by_date, spec.group_pooling)
 
     %{
       group: group,
@@ -327,6 +332,37 @@ defmodule TrackExperiment.Analysis do
     }
     |> Map.merge(closes_totals(closes_by_date))
     |> Map.merge(describe(pooled, spec))
+    |> Map.put(:pooling, spec.group_pooling)
+  end
+
+  # :session_mean — one observation per session: the mean of the member
+  #   gaps that session (sessions with few members weigh as much as full ones).
+  # :stacked — every (session, member) gap is its own observation, as the
+  #   pairs exit test pooled. Observations within a session are correlated,
+  #   so its bound is optimistic; prefer :session_mean unless matching such
+  #   a readout.
+  defp pool(members, by_date, :session_mean) do
+    pooled = Map.new(by_date, fn {date, ds} -> {date, Enum.sum(ds) / length(ds)} end)
+
+    closes =
+      members
+      |> Enum.flat_map(fn m -> Map.to_list(m.closes_by_date) end)
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+      |> Map.new(fn {date, cs} ->
+        {date, Enum.reduce(cs, {0, 0}, fn {tc, cc}, {t, c} -> {t + tc, c + cc} end)}
+      end)
+
+    {pooled, closes}
+  end
+
+  defp pool(members, _by_date, :stacked) do
+    pooled =
+      for m <- members, {date, d} <- m.diffs, into: %{}, do: {{date, m.treatment}, d}
+
+    closes =
+      for m <- members, {date, c} <- m.closes_by_date, into: %{}, do: {{date, m.treatment}, c}
+
+    {pooled, closes}
   end
 
   # ── decisions ──────────────────────────────────────────────────────
@@ -348,17 +384,21 @@ defmodule TrackExperiment.Analysis do
 
         # The decision only ever sees the sessions up to the current look
         # (or up to max_sessions without looks) — later data can't move it.
-        dates =
+        sessions =
           item.diffs
           |> Map.keys()
+          |> Enum.map(&key_date/1)
+          |> Enum.uniq()
           |> Enum.sort(Date)
           |> Enum.take(decision_sessions(look, item, spec))
+          |> MapSet.new()
 
-        values = Enum.map(dates, &Map.fetch!(item.diffs, &1))
+        keys = item.diffs |> sorted_keys() |> Enum.filter(&MapSet.member?(sessions, key_date(&1)))
+        values = Enum.map(keys, &Map.fetch!(item.diffs, &1))
         stats = Stats.paired(values, stat_opts(spec, decision_alpha, level_alpha))
 
         decision_closes =
-          item.closes_by_date |> Map.take(dates) |> closes_totals()
+          item.closes_by_date |> Map.take(keys) |> closes_totals()
 
         item
         |> Map.put(:look, look)
