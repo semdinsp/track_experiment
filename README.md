@@ -47,9 +47,26 @@ record something about a running experiment without changing it, use
 `amend/3`. To change the design, start a linked experiment
 (`parent_experiment_id`).
 
-**Concluding is the user's call.** Wire `conclude/3` to the UI only.
-Give MCP tools and agents `propose_conclusion/3`, which stores a
-proposal and leaves the status unchanged.
+**Concluding is the user's call.** The library can't tell an agent from
+a person: `:actor` is whatever the caller passes. Host apps must:
+
+- expose `conclude/3`, `abort/3` and `import_experiment/2` only in the
+  signed-in user's UI, never as MCP tools;
+- give agents `propose_conclusion/3`, which stores a proposal and
+  leaves the status unchanged;
+- set `:actor` from the authenticated session, never from tool input.
+
+Concluding clears the proposal and records in the event whether you
+accepted it or overrode it.
+
+**Stale data can't overwrite newer decisions.** Every status change
+re-reads the row under `SELECT … FOR UPDATE`. A stale struct (an open
+LiveView, a long snapshot, an agent session) gets
+`{:error, {:bad_status, current}}`. Snapshots and previews read the
+spec, `compare_from` and arms from the database, never from the
+caller's struct. Concluded and aborted experiments refuse new snapshots,
+so the readout the decision was made on stays the latest one; use
+`preview/2` to look again.
 
 ### The analysis spec
 
@@ -64,14 +81,45 @@ stores its own:
   - `:all_arms`: only sessions **every** arm traded, as
     `stop_ab_report` does.
 
-Bound names follow `TradingCore.Stats`. `lcb90` is a one-sided bound,
-and under `:z` the multipliers are exactly `TradingCore.Stats.z/1`'s.
+Empty sessions (`empty_session`) decide what happens when one arm traded
+a session and another didn't:
+
+- `:skip` (the default): the session is left out of the comparison.
+  This matches `stop_ab_report`.
+- `:zero`: every session any judged arm traded counts as 0.0 for the
+  arms that didn't. **Use this for filter, gating and entry-timing
+  treatments**, because the sessions they skip are where their effect
+  is.
+
+Reports carry `lcb` / `ucb`: one-sided bounds at the spec's `level`, so
+`lcb` at `:p90` is what `TradingCore.Stats` calls `lcb90`. Under `:z`
+the multipliers are exactly `TradingCore.Stats.z/1`'s.
+
+**Decision looks.** Re-checking a fixed bound on every snapshot inflates
+false adoptions. Pre-register when the rule applies, for example
+`decision_looks: [10, 20]`:
+
+- Below the first look the decision is `insufficient`.
+- At each look the rule is applied to exactly the first L common
+  sessions, with alpha split across the planned looks (Bonferroni
+  over looks).
+- Data past the current look is shown but never decides.
+- Only the last look can say `no_difference`.
+
+With `decision_looks: []` the rule runs on all data at every snapshot,
+and the report is flagged `unplanned_looks: true`.
+
+Snapshots and previews end at the **last completed session** in the
+spec's timezone, unless `:until` is given. That keeps today's partial
+session out. `start/2` defaults `compare_from` to the next session
+date, so runs from earlier on the start day never count.
 
 The decision is made for each treatment against its control, on the
 paired per-session difference:
 
-1. Below `min_sessions` common sessions, or either arm below
-   `min_closes` closes → `insufficient`.
+1. Below `min_sessions` (or the first decision look) common sessions,
+   or either side below `min_closes` closes on those sessions →
+   `insufficient`.
 2. Paired lower bound > `adopt_lcb_above` and mean ≥
    `adopt_min_effect` → `adopt`. With `:holm`, the Holm-adjusted p
    must also be < alpha.
@@ -81,9 +129,15 @@ paired per-session difference:
 
 Optional extra tests: exact sign test (on by default), seeded
 bootstrap, and seeded sign-flip permutation (exact for n ≤ 16).
-Multiple testing: `:none`, `:bonferroni` or `:holm`. Each pair also
-reports `sessions_needed`, the number of sessions the bound would need
-to clear if the current mean and sd held.
+Multiple testing: `:none`, `:bonferroni` or `:holm`. The family is fixed
+by the design: every pair or group counts, including ones that can't be
+tested yet. Each pair also reports `additional_sessions_needed`: how
+many more sessions the bound would need to clear if the current mean
+and sd held, and nil when no sample size would adopt.
+
+`ready` is true once every judged item is past step 1. A judged item is
+each group, plus each treatment that isn't in a group. A `screen` is
+ready once it has candidates and none is pending.
 
 ### Health checks (on every snapshot)
 
@@ -96,6 +150,8 @@ to clear if the current mean and sd held.
 - `no_control`: a treatment has no control it can be judged against.
 - `not_diverged`: the treatment and its control have been identical on
   every session so far.
+- `unmatched_runs`: the adapter returned runs whose version id is no
+  arm's. These runs are left out of the readout.
 - `role_conflict`: the version is an arm in another active experiment,
   in a different role.
 
@@ -125,6 +181,11 @@ should skip these. This replaces tag-prefix conventions such as `ab:`,
 
    Sessions are dated with `DateTime.shift_zone/2`, so the app needs
    `config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase`.
+   Creating an experiment fails without it.
+
+   Requirements: **Postgres only** (the library uses `ilike`, array
+   columns and `FOR UPDATE`). `trading_core` must be checked out at
+   `../trading_core`, the same layout the apps already use.
 
 3. **Migration**:
 
@@ -145,6 +206,14 @@ should skip these. This replaces tag-prefix conventions such as `ab:`,
      `:exit_at` or `:session_date`, and `:exit_reason`.
    - The adapter owns churn, exclusions and the cost basis.
    - `version_states/1` (optional) feeds the health checks.
+   - `opts` arrive with **string keys**, including `"compare_from"`
+     and `"until"`, so the adapter can limit its query to the window.
+   - Version ids are normalised, so upper-case strings and raw 16-byte
+     binaries both match.
+
+   Large experiments with `bootstrap` or `permutation` enabled are
+   CPU-heavy (`resamples` is capped at 50,000). Run their snapshots
+   from a job, not a LiveView request.
 
    See the moduledoc for an example.
 
