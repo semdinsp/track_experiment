@@ -68,8 +68,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                     <.link
                       id={"learning-title-" <> e.slug}
                       navigate={Web.href(@base, e.slug)}
-                      class="font-semibold uppercase tracking-wide text-base-content hover:text-primary"
+                      class="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide text-base-content hover:text-primary"
                     >
+                      <.link_icon />
                       {e.title}
                     </.link>
                     <.outcome_badge outcome={e.outcome} />
@@ -98,6 +99,24 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
           </ol>
         </div>
       </.page>
+      """
+    end
+
+    # Heroicons "link" (20px solid), inlined: the hosts' `.icon` component
+    # isn't available to a library, and currentColor follows the theme.
+    defp link_icon(assigns) do
+      ~H"""
+      <svg
+        class="h-4 w-4 shrink-0 text-primary"
+        xmlns="http://www.w3.org/2000/svg"
+        viewBox="0 0 20 20"
+        fill="currentColor"
+        aria-hidden="true"
+        data-icon="link"
+      >
+        <path d="M12.232 4.232a2.5 2.5 0 0 1 3.536 3.536l-1.225 1.224a.75.75 0 0 0 1.061 1.06l1.224-1.224a4 4 0 0 0-5.656-5.656l-3 3a4 4 0 0 0 .225 5.865.75.75 0 0 0 .977-1.138 2.5 2.5 0 0 1-.142-3.667l3-3Z" />
+        <path d="M11.603 7.963a.75.75 0 0 0-.977 1.138 2.5 2.5 0 0 1 .142 3.667l-3 3a2.5 2.5 0 0 1-3.536-3.536l1.225-1.224a.75.75 0 0 0-1.061-1.06l-1.224 1.224a4 4 0 1 0 5.656 5.656l3-3a4 4 0 0 0-.225-5.865Z" />
+      </svg>
       """
     end
 

@@ -652,6 +652,7 @@ defmodule TrackExperiment.Web.PagesTest do
         refute has_element?(view, card, "Details in the notes")
       end
 
+      assert has_element?(view, "#learning-title-lit-a svg[data-icon=link][aria-hidden=true]")
       assert has_element?(view, "#learning-lit-a header a", "Literature A")
       assert has_element?(view, "#learning-lit-b header a", "Literature B")
       assert has_element?(view, "ol.space-y-3")
