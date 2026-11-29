@@ -86,10 +86,14 @@ a session and another didn't:
 
 - `:skip` (the default): the session is left out of the comparison.
   This matches `stop_ab_report`.
-- `:zero`: every session any judged arm traded counts as 0.0 for the
-  arms that didn't. **Use this for filter, gating and entry-timing
+- `:zero`: a session either arm of a pair traded counts as 0.0 for the
+  arm that didn't. **Use this for filter, gating and entry-timing
   treatments**, because the sessions they skip are where their effect
   is.
+
+The zero-fill is done per pair, from that treatment's and control's own
+sessions, so one pair's busy calendar never pads another's. Under
+`:all_arms` the judged arms share one calendar.
 
 Reports carry `lcb` / `ucb`: one-sided bounds at the spec's `level`, so
 `lcb` at `:p90` is what `TradingCore.Stats` calls `lcb90`. Under `:z`
@@ -103,11 +107,18 @@ false adoptions. Pre-register when the rule applies, for example
 - At each look the rule is applied to exactly the first L common
   sessions, with alpha split across the planned looks (Bonferroni
   over looks).
-- Data past the current look is shown but never decides.
+- Data past the current look is shown but never decides. That includes
+  the `min_closes` floor, which counts only the look's sessions.
 - Only the last look can say `no_difference`.
 
-With `decision_looks: []` the rule runs on all data at every snapshot,
-and the report is flagged `unplanned_looks: true`.
+With `decision_looks: []` the rule runs on all data (capped at
+`max_sessions`) at every snapshot, and the report is flagged
+`unplanned_looks: true`.
+
+Multiple-testing families: the decision family is exactly what
+readiness judges, meaning each group plus each treatment not in a
+group. Members of a group are decided among themselves for display only
+(`informational: true`).
 
 Snapshots and previews end at the **last completed session** in the
 spec's timezone, unless `:until` is given. That keeps today's partial
@@ -208,6 +219,9 @@ should skip these. This replaces tag-prefix conventions such as `ab:`,
    - `version_states/1` (optional) feeds the health checks.
    - `opts` arrive with **string keys**, including `"compare_from"`
      and `"until"`, so the adapter can limit its query to the window.
+   - Keys in the locked `spec.adapter_opts` win over a caller's
+     `:adapter_opts`, so a snapshot can't loosen a pre-registered
+     filter.
    - Version ids are normalised, so upper-case strings and raw 16-byte
      binaries both match.
 
