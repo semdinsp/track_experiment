@@ -26,7 +26,11 @@ defmodule TrackExperiment.MixProject do
       {:uuidv7, "~> 1.0"},
       {:jason, "~> 1.4"},
       {:trading_core, path: "../trading_core"},
-      {:postgrex, "~> 0.20", only: :test}
+      {:postgrex, "~> 0.20", only: :test},
+      # The web layer (LiveViews, router macro, embeddable components) is
+      # compiled only when the host has LiveView — all three apps do.
+      {:phoenix_live_view, "~> 1.1", optional: true},
+      {:lazy_html, ">= 0.1.0", only: :test}
     ]
   end
 

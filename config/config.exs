@@ -17,6 +17,19 @@ if config_env() == :test do
 
   config :track_experiment, repo: TrackExperiment.TestRepo
 
+  config :track_experiment, :web,
+    layout: {TrackExperiment.TestLayouts, :app},
+    version_path: "/versions/:id"
+
+  config :track_experiment, TrackExperiment.TestEndpoint,
+    url: [host: "localhost"],
+    secret_key_base: String.duplicate("t", 64),
+    live_view: [signing_salt: "track-experiment-test"],
+    render_errors: [formats: [html: TrackExperiment.TestLayouts]],
+    server: false
+
+  config :phoenix, :json_library, Jason
+
   config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase
   config :tzdata, :autoupdate, :disabled
   config :logger, level: :warning
