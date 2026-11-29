@@ -285,8 +285,19 @@ track_experiment_routes "/experiments"
 config :track_experiment, :web,
   layout: {MyAppWeb.Layouts, :app},            # gets flash + current_scope
   version_path: "/strategy_versions/:id",      # optional
-  actor: {MyAppWeb.ExperimentActor, :name}     # optional: assigns -> who; default current_scope.user.email, else "ui"
+  actor: {MyAppWeb.ExperimentActor, :name},    # optional: assigns -> who; default current_scope.user.email, else "ui"
+  allow_anonymous: false                       # default; true only for an app whose UI has no login
 ```
+
+The pages refuse to render without a signed-in user (`current_scope`)
+unless `allow_anonymous: true` is set. So mount them inside the
+authenticated `live_session`. The confirm prompts on Start, Conclude and
+Abort use `data-confirm`, which needs the host's `phoenix_html` JS
+(`import "phoenix_html"`, the Phoenix default).
+
+An agent driving a signed-in browser could still press Conclude.
+"Agents never conclude" holds through the MCP tools, not through a
+browser session the agent controls.
 
 ```css
 /* assets/css/app.css: let Tailwind see the library's classes */
@@ -326,7 +337,8 @@ TrackExperiment.get_experiment!(id_or_slug)
 TrackExperiment.list_snapshots(exp) / latest_snapshot(exp) / list_events(exp) / children(exp)
 TrackExperiment.experiments_for_version(version_id)   # [%{experiment:, arm:}] — for an "in experiments …" badge
 TrackExperiment.protected_version_ids() / protected?(version_id)
-TrackExperiment.learnings() / status_counts()
+TrackExperiment.learnings() / learnings_count() / status_counts()
+TrackExperiment.latest_snapshot_summaries(ids)    # %{id => %{computed_at, sessions, ready, decision_counts}}
 
 TrackExperiment.add_candidate(exp, %{label:, symbols:, group:})
 TrackExperiment.record_candidate_result(candidate, "screen", %{passed: true, ...}, %{verdict: "passed"})
