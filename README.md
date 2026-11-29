@@ -120,9 +120,16 @@ readiness judges, meaning each group plus each treatment not in a
 group. Members of a group are decided among themselves for display only
 (`informational: true`).
 
-Snapshots and previews end at the **last completed session** in the
-spec's timezone, unless `:until` is given. That keeps today's partial
-session out. `start/2` defaults `compare_from` to the next session
+Snapshots and previews end at the **last closed session** in the
+spec's timezone, unless `:until` is given: today once the local time is
+past `config :track_experiment, session_close: ~T[16:15:00]` (the
+default), otherwise yesterday. That keeps today's partial session out
+without a day's lag after the close.
+
+`start/2` refuses specs the adapter's optional `supports?/1` rejects,
+and arms whose version is missing, retired or deleted. A
+`compare_from` on or before the start date is allowed, for backfills,
+but the `started` event records `retrospective: true`. `start/2` defaults `compare_from` to the next session
 date, so runs from earlier on the start day never count.
 
 The decision is made for each treatment against its control, on the
@@ -216,7 +223,11 @@ should skip these. This replaces tag-prefix conventions such as `ab:`,
      keys: `:version_id` and `:value`. Optional: `:entry_at`,
      `:exit_at` or `:session_date`, and `:exit_reason`.
    - The adapter owns churn, exclusions and the cost basis.
-   - `version_states/1` (optional) feeds the health checks.
+   - `version_states/1` (optional) feeds the health checks and the
+     arm check at start.
+   - `supports?/1` (optional) returns `:ok` or `{:error, reason}` for a
+     spec's metric and cost basis. Implement it so an unservable spec
+     can never be locked in.
    - `opts` arrive with **string keys**, including `"compare_from"`
      and `"until"`, so the adapter can limit its query to the window.
    - Keys in the locked `spec.adapter_opts` win over a caller's
@@ -239,7 +250,8 @@ TrackExperiment.update_experiment(exp, attrs)     # locked fields rejected after
 TrackExperiment.add_arm(exp, attrs) / remove_arm(exp, arm)   # drafts only
 TrackExperiment.start(exp, actor: "claude")
 TrackExperiment.snapshot(exp)                     # compute + store; running → ready when floors met
-TrackExperiment.preview(exp)                      # compute, don't store
+TrackExperiment.preview(exp)                      # compute from the stored experiment, don't store
+TrackExperiment.preview_attrs(attrs)              # compute for unsaved attrs (dry run; writes nothing)
 TrackExperiment.amend(exp, "msg") / note(exp, "msg")
 TrackExperiment.propose_conclusion(exp, %{outcome:, conclusion:}, actor: "claude")
 TrackExperiment.conclude(exp, %{outcome:, conclusion:, learning:}, actor: "user")
@@ -249,7 +261,7 @@ TrackExperiment.import_experiment(attrs)          # past experiments, any status
 TrackExperiment.list_experiments(status: "running", tag: "stops", kind: "grid", search: "cooldown")
 TrackExperiment.get_experiment!(id_or_slug)
 TrackExperiment.list_snapshots(exp) / latest_snapshot(exp) / list_events(exp) / children(exp)
-TrackExperiment.experiments_for_version(version_id)   # "in experiments …" badge
+TrackExperiment.experiments_for_version(version_id)   # [%{experiment:, arm:}] — for an "in experiments …" badge
 TrackExperiment.protected_version_ids() / protected?(version_id)
 TrackExperiment.learnings() / status_counts()
 
