@@ -474,5 +474,79 @@ defmodule TrackExperiment.Web.PagesTest do
     end
   end
 
+  describe "embed and concurrency hardening (options-sim review)" do
+    alias TrackExperiment.Web.Embed
+
+    test "an embed degrades to :error instead of crashing, and logs" do
+      socket = %Phoenix.LiveView.Socket{}
+
+      assert Embed.load(socket, :k, fn -> raise "relation does not exist" end).assigns.data ==
+               :error
+
+      assert Embed.load(socket, :k, fn -> exit(:timeout) end).assigns.data == :error
+    end
+
+    test "an embed re-reads only when its key changes or the cache is old" do
+      me = self()
+
+      fun = fn ->
+        send(me, :queried)
+        :data
+      end
+
+      socket = Embed.load(%Phoenix.LiveView.Socket{}, :a, fun)
+      assert_received :queried
+      socket = Embed.load(socket, :a, fun)
+      refute_received :queried
+      _ = Embed.load(socket, :b, fun)
+      assert_received :queried
+
+      stale =
+        Phoenix.Component.assign(socket, loaded_at: System.monotonic_time(:millisecond) - 31_000)
+
+      _ = Embed.load(stale, :a, fun)
+      assert_received :queried
+    end
+
+    test "the version badge renders nothing when the version is in no experiment" do
+      html =
+        render_component(TrackExperiment.Web.VersionExperiments, id: "v", version_id: uuid())
+
+      assert html =~ "hidden"
+      refute html =~ "In experiments"
+    end
+
+    test "the card can drop its own heading for a host section" do
+      html = render_component(TrackExperiment.Web.ExperimentsCard, id: "c", show_title: false)
+      refute html =~ "<h2"
+      assert html =~ "Open experiments →"
+    end
+
+    test "a snapshot overlapping a newer one stands down" do
+      {exp, a, b} = experiment()
+      {:ok, exp} = TrackExperiment.start(exp)
+
+      # Another tab's snapshot landed while this one was computing.
+      TestRepo.insert!(%TrackExperiment.Schemas.Snapshot{
+        experiment_id: exp.id,
+        computed_at: DateTime.add(DateTime.utc_now(), 5, :second),
+        report: %{}
+      })
+
+      runs = series(a, 0.1, 6) ++ series(b, 0.3, 6)
+
+      assert {:error, :snapshot_in_progress} =
+               TrackExperiment.snapshot(exp, @opts ++ [adapter_opts: %{runs: runs}])
+
+      assert length(TrackExperiment.list_snapshots(exp)) == 1
+    end
+
+    test "search terms are capped", %{conn: conn} do
+      {:ok, view, _} = live(conn, "/experiments?q=" <> String.duplicate("x", 500))
+      assert render(view) =~ ~s(value="#{String.duplicate("x", 120)}")
+      refute render(view) =~ String.duplicate("x", 121)
+    end
+  end
+
   def actor_name(_assigns), do: "scott"
 end

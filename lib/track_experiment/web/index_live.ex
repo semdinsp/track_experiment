@@ -12,6 +12,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     @tabs ["all" | Experiment.statuses()]
     @list_limit 500
+    @max_query 120
 
     @impl true
     def mount(_params, _session, socket) do
@@ -22,7 +23,8 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
     def handle_params(params, uri, socket) do
       filters = %{
         status: params |> Map.get("status", "all") |> valid_tab(),
-        q: Map.get(params, "q", ""),
+        # list_experiments escapes LIKE wildcards; cap the length too.
+        q: params |> Map.get("q", "") |> to_string() |> String.slice(0, @max_query),
         kind: blank_to_nil(params["kind"]),
         tag: blank_to_nil(params["tag"])
       }
@@ -127,6 +129,7 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
               name="q"
               value={@filters.q}
               placeholder="Search title, slug, hypothesis"
+              maxlength="120"
               phx-debounce="300"
               class="input input-sm w-72 rounded-none border-base-300 bg-base-100 font-data text-xs"
               aria-label="Search experiments"

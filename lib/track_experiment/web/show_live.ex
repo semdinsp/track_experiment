@@ -226,6 +226,9 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     defp actor(socket), do: Web.actor(socket.assigns)
 
+    defp error_text(:snapshot_in_progress),
+      do: "Another snapshot was being stored at the same time — kept that one."
+
     defp error_text({:bad_status, s}),
       do: "Not allowed while the experiment is #{s} (it may have changed — reloaded)."
 

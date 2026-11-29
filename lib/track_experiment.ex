@@ -725,6 +725,7 @@ defmodule TrackExperiment do
   stored (string keys).
   """
   def snapshot(%Experiment{id: id}, opts \\ []) do
+    started = now()
     exp = reload(id, opts)
 
     with :ok <- status_in(exp, ["running", "ready"]),
@@ -732,6 +733,16 @@ defmodule TrackExperiment do
          {:ok, stored} <- encode_report(report) do
       Multi.new()
       |> Multi.run(:fresh, fn repo, _ -> lock_status(repo, id, ["running", "ready"]) end)
+      # Concurrent snapshots (two tabs, a tab and the cron job) serialise
+      # on the row lock above; the later one sees the earlier one's row and
+      # stands down, so one readout is stored per round.
+      |> Multi.run(:not_concurrent, fn repo, _ ->
+        newer =
+          from(s in Snapshot, where: s.experiment_id == ^id and s.computed_at >= ^started)
+          |> repo.exists?()
+
+        if newer, do: {:error, :snapshot_in_progress}, else: {:ok, :clear}
+      end)
       |> Multi.insert(
         :snapshot,
         Snapshot.changeset(%{
