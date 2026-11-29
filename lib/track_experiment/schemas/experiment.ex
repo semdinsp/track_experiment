@@ -156,7 +156,7 @@ defmodule TrackExperiment.Schemas.Experiment do
 
   defp validate_core(cs) do
     cs
-    |> validate_required([:slug, :title, :kind])
+    |> validate_required([:slug, :title, :kind, :analysis_spec])
     |> validate_format(:slug, ~r/^[A-Za-z0-9][A-Za-z0-9:._\-]*$/,
       message: "letters, digits and : . _ - only"
     )

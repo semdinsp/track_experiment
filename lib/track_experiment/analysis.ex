@@ -57,32 +57,45 @@ defmodule TrackExperiment.Analysis do
     raw = Sessions.group(matched, spec, from: experiment.compare_from, until: until)
     judged_vids = judged_version_ids(arms)
 
+    # Under :pair alignment, empty sessions are filled per pair (from that
+    # treatment's and control's own sessions); under :all_arms the judged
+    # arms share one calendar by definition.
     grouped =
-      raw
-      |> fill_empty(judged_vids, spec.empty_session)
-      |> align(judged_vids, spec.session_alignment)
+      case spec.session_alignment do
+        :pair -> raw
+        :all_arms -> raw |> fill_empty(judged_vids, spec.empty_session) |> align(judged_vids)
+      end
 
     arm_stats = Enum.map(arms, &arm_summary(&1, grouped, raw, spec))
     by_arm_id = Map.new(arm_stats, &{&1.id, &1})
 
-    pairs =
+    raw_pairs =
       arms
       |> Enum.filter(&(&1.role == "treatment"))
       |> Enum.map(&pair(&1, arms, by_arm_id, spec))
-      |> decide_family(spec)
 
-    groups =
-      pairs
-      |> Enum.filter(& &1.group)
+    {grouped_pairs, ungrouped_pairs} = Enum.split_with(raw_pairs, & &1.group)
+
+    raw_groups =
+      grouped_pairs
       |> Enum.group_by(& &1.group)
       |> Enum.map(fn {group, members} -> group_summary(group, members, spec) end)
       |> Enum.sort_by(& &1.group)
-      |> decide_family(spec)
+
+    # One family: exactly the items readiness judges (each group, plus each
+    # treatment not in a group). Grouped members are decided among
+    # themselves for display only.
+    judged = decide_family(raw_groups ++ ungrouped_pairs, spec)
+    {groups, ungrouped} = Enum.split_with(judged, &Map.has_key?(&1, :members))
+
+    members =
+      grouped_pairs |> decide_family(spec) |> Enum.map(&Map.put(&1, :informational, true))
+
+    order = raw_pairs |> Enum.with_index() |> Map.new(fn {p, i} -> {p.treatment_arm_id, i} end)
+    pairs = Enum.sort_by(members ++ ungrouped, &Map.fetch!(order, &1.treatment_arm_id))
 
     candidates = Keyword.get(opts, :candidates, [])
     screen = if experiment.kind == "screen", do: screen_summary(candidates, spec)
-
-    judged = groups ++ Enum.reject(pairs, & &1.group)
 
     ready =
       case experiment.kind do
@@ -95,8 +108,8 @@ defmodule TrackExperiment.Analysis do
       spec: spec_summary(spec),
       unplanned_looks: spec.decision_looks == [],
       arms: Enum.map(arm_stats, &Map.drop(&1, [:by_session, :closes_by_session])),
-      pairs: Enum.map(pairs, &Map.drop(&1, [:diffs])),
-      groups: Enum.map(groups, &Map.drop(&1, [:diffs])),
+      pairs: Enum.map(pairs, &Map.drop(&1, [:diffs, :closes_by_date])),
+      groups: Enum.map(groups, &Map.drop(&1, [:diffs, :closes_by_date])),
       screen: screen,
       unmatched_runs: length(unmatched),
       ready: ready,
@@ -115,8 +128,8 @@ defmodule TrackExperiment.Analysis do
 
   @empty %{closes: 0, by_session: %{}, closes_by_session: %{}, exit_reasons: %{}}
 
-  # `:zero`: every session any judged arm traded counts as 0.0 for the
-  # judged arms that didn't trade it.
+  # `:all_arms` + `:zero`: every session any judged arm traded counts as
+  # 0.0 for the judged arms that didn't trade it.
   defp fill_empty(grouped, _judged, :skip), do: grouped
 
   defp fill_empty(grouped, judged, :zero) do
@@ -142,9 +155,7 @@ defmodule TrackExperiment.Analysis do
 
   # `:all_arms`: keep only the sessions every judged arm has, so per-arm
   # and paired numbers share one session set (stop_ab_report).
-  defp align(grouped, _judged, :pair), do: grouped
-
-  defp align(grouped, judged, :all_arms) do
+  defp align(grouped, judged) do
     common =
       judged
       |> Enum.map(fn vid ->
@@ -222,27 +233,43 @@ defmodule TrackExperiment.Analysis do
         base
         |> Map.merge(%{common_sessions: 0, treatment_closes: 0, control_closes: 0, paired: nil})
         |> Map.merge(%{error: :no_control, decision: :insufficient, diffs: %{}})
+        |> Map.put(:closes_by_date, %{})
 
       %Arm{} ->
         c = Map.fetch!(by_arm_id, control.id)
-        common = t.by_session |> Map.keys() |> Enum.filter(&Map.has_key?(c.by_session, &1))
+        dates = pair_dates(t, c, spec.empty_session)
 
         diffs =
-          Map.new(common, fn date ->
-            {date, Map.fetch!(t.by_session, date) - Map.fetch!(c.by_session, date)}
+          Map.new(dates, fn date ->
+            {date, Map.get(t.by_session, date, 0.0) - Map.get(c.by_session, date, 0.0)}
+          end)
+
+        closes_by_date =
+          Map.new(dates, fn date ->
+            {date, {Map.get(t.closes_by_session, date, 0), Map.get(c.closes_by_session, date, 0)}}
           end)
 
         base
-        |> Map.merge(%{
-          treatment_closes: closes_on(t, common),
-          control_closes: closes_on(c, common)
-        })
+        |> Map.merge(closes_totals(closes_by_date))
+        |> Map.put(:closes_by_date, closes_by_date)
         |> Map.merge(describe(diffs, spec))
     end
   end
 
-  defp closes_on(arm_stat, dates),
-    do: dates |> Enum.map(&Map.get(arm_stat.closes_by_session, &1, 0)) |> Enum.sum()
+  # :skip — sessions both arms traded; :zero — sessions either traded
+  # (the missing side counts as 0.0).
+  defp pair_dates(t, c, :skip),
+    do: t.by_session |> Map.keys() |> Enum.filter(&Map.has_key?(c.by_session, &1))
+
+  defp pair_dates(t, c, :zero),
+    do: Enum.uniq(Map.keys(t.by_session) ++ Map.keys(c.by_session))
+
+  defp closes_totals(closes_by_date) do
+    {t, c} =
+      Enum.reduce(closes_by_date, {0, 0}, fn {_d, {tc, cc}}, {t, c} -> {t + tc, c + cc} end)
+
+    %{treatment_closes: t, control_closes: c}
+  end
 
   defp resolve_control(%Arm{control_arm_id: id}, arms) when not is_nil(id),
     do: Enum.find(arms, &(&1.id == id and &1.role == "control"))
@@ -278,6 +305,14 @@ defmodule TrackExperiment.Analysis do
     pooled = Map.new(by_date, fn {date, ds} -> {date, Enum.sum(ds) / length(ds)} end)
     counts = Enum.map(by_date, fn {_date, ds} -> length(ds) end)
 
+    closes_by_date =
+      members
+      |> Enum.flat_map(fn m -> Map.to_list(m.closes_by_date) end)
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+      |> Map.new(fn {date, cs} ->
+        {date, Enum.reduce(cs, {0, 0}, fn {tc, cc}, {t, c} -> {t + tc, c + cc} end)}
+      end)
+
     %{
       group: group,
       pairs: length(members),
@@ -286,9 +321,9 @@ defmodule TrackExperiment.Analysis do
         min: Enum.min(counts, fn -> 0 end),
         max: Enum.max(counts, fn -> 0 end)
       },
-      treatment_closes: Enum.sum(Enum.map(members, & &1.treatment_closes)),
-      control_closes: Enum.sum(Enum.map(members, & &1.control_closes))
+      closes_by_date: closes_by_date
     }
+    |> Map.merge(closes_totals(closes_by_date))
     |> Map.merge(describe(pooled, spec))
   end
 
@@ -308,12 +343,25 @@ defmodule TrackExperiment.Analysis do
     staged =
       Enum.map(items, fn item ->
         look = current_look(item, looks)
-        values = item.diffs |> ordered() |> Enum.take(look_sessions(look, item))
+
+        # The decision only ever sees the sessions up to the current look
+        # (or up to max_sessions without looks) — later data can't move it.
+        dates =
+          item.diffs
+          |> Map.keys()
+          |> Enum.sort(Date)
+          |> Enum.take(decision_sessions(look, item, spec))
+
+        values = Enum.map(dates, &Map.fetch!(item.diffs, &1))
         stats = Stats.paired(values, stat_opts(spec, decision_alpha, level_alpha))
+
+        decision_closes =
+          item.closes_by_date |> Map.take(dates) |> closes_totals()
 
         item
         |> Map.put(:look, look)
         |> Map.put(:decision_stats, stats)
+        |> Map.put(:decision_closes, decision_closes)
         |> Map.put(:adjusted_alpha, decision_alpha)
         |> Map.merge(extras(values, spec, decision_alpha))
       end)
@@ -352,9 +400,12 @@ defmodule TrackExperiment.Analysis do
     end
   end
 
-  defp look_sessions(nil, item), do: item.common_sessions
-  defp look_sessions(%{sessions: nil}, _item), do: 0
-  defp look_sessions(%{sessions: l}, _item), do: l
+  defp decision_sessions(nil, item, %{max_sessions: max}) when is_integer(max),
+    do: min(item.common_sessions, max)
+
+  defp decision_sessions(nil, item, _spec), do: item.common_sessions
+  defp decision_sessions(%{sessions: nil}, _item, _spec), do: 0
+  defp decision_sessions(%{sessions: l}, _item, _spec), do: l
 
   defp extras(values, spec, alpha) do
     %{}
@@ -385,7 +436,8 @@ defmodule TrackExperiment.Analysis do
       p.n < spec.min_sessions ->
         :insufficient
 
-      item.treatment_closes < spec.min_closes or item.control_closes < spec.min_closes ->
+      item.decision_closes.treatment_closes < spec.min_closes or
+          item.decision_closes.control_closes < spec.min_closes ->
         :insufficient
 
       adopt?(p, holm_p, look_alpha, spec) ->
@@ -412,19 +464,41 @@ defmodule TrackExperiment.Analysis do
   end
 
   # Further common sessions needed — beyond what the item has now — for
-  # the decision bound to clear `adopt_lcb_above` if mean and sd held.
-  # nil when no sample size would adopt (mean below the threshold or the
-  # minimum effect) or when not computable.
+  # the decision bound to clear `adopt_lcb_above` if mean and sd held,
+  # rounded up to the next planned decision point. nil when no planned
+  # decision point can get there: the plan is finished (final look, or
+  # max_sessions reached), the need exceeds the plan, the mean is below
+  # the threshold or minimum effect, or it isn't computable.
   defp additional_needed(%{paired: nil}, _spec), do: nil
 
-  defp additional_needed(%{paired: p, decision_stats: d, common_sessions: n}, spec) do
-    if p.mean && p.mean >= spec.adopt_min_effect do
-      case Stats.sessions_needed(p.mean, p.sd, d.q || p.q, spec.adopt_lcb_above) do
-        nil -> nil
-        needed -> max(0, Enum.max([needed, spec.min_sessions | spec.decision_looks]) - n)
-      end
+  defp additional_needed(%{paired: p, decision_stats: d, common_sessions: n} = item, spec) do
+    with false <- plan_finished?(item, spec),
+         true <- is_number(p.mean) and p.mean >= spec.adopt_min_effect,
+         needed when is_integer(needed) <-
+           Stats.sessions_needed(p.mean, p.sd, d.q || p.q, spec.adopt_lcb_above),
+         target when is_integer(target) <- decision_point(max(needed, spec.min_sessions), spec) do
+      max(0, target - n)
+    else
+      _ -> nil
     end
   end
+
+  defp plan_finished?(%{look: %{final: true}}, _spec), do: true
+
+  defp plan_finished?(%{look: nil, common_sessions: n}, %{max_sessions: max})
+       when is_integer(max),
+       do: n >= max
+
+  defp plan_finished?(_item, _spec), do: false
+
+  # The first planned point at which `sessions` sessions would be judged.
+  defp decision_point(sessions, %{decision_looks: [_ | _] = looks}),
+    do: Enum.find(looks, &(&1 >= sessions))
+
+  defp decision_point(sessions, %{max_sessions: max}) when is_integer(max) and sessions > max,
+    do: nil
+
+  defp decision_point(sessions, _spec), do: sessions
 
   # ── screens ────────────────────────────────────────────────────────
 

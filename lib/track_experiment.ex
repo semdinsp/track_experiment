@@ -342,7 +342,12 @@ defmodule TrackExperiment do
     else
       Multi.new()
       |> Multi.run(:fresh, fn repo, _ -> lock_status(repo, exp.id, ["draft"]) end)
-      |> Multi.delete(:arm, arm)
+      |> Multi.run(:arm, fn repo, _ ->
+        case repo.get(Arm, arm.id) do
+          nil -> {:error, :not_found}
+          current -> repo.delete(current)
+        end
+      end)
       |> repo(opts).transaction()
       |> unwrap(:arm)
     end
@@ -590,9 +595,13 @@ defmodule TrackExperiment do
       |> Enum.map(&Sessions.normalize_id/1)
       |> Enum.uniq()
 
+    # The locked spec's options win: a caller may add keys (e.g. a test
+    # adapter's data) but can't loosen a pre-registered filter.
     adapter_opts =
-      (spec.adapter_opts || %{})
-      |> Map.merge(stringify(Keyword.get(opts, :adapter_opts, %{})))
+      opts
+      |> Keyword.get(:adapter_opts, %{})
+      |> stringify()
+      |> Map.merge(spec.adapter_opts || %{})
       |> Map.merge(%{"compare_from" => exp.compare_from, "until" => until})
 
     runs = if version_ids == [], do: [], else: adapter.runs(version_ids, spec, adapter_opts)
@@ -608,7 +617,7 @@ defmodule TrackExperiment do
      report
      |> Map.put(:health, health)
      |> Map.put(:version_states, states)
-     |> Map.put(:adapter_opts, Map.drop(adapter_opts, ["runs"]))}
+     |> Map.put(:adapter_opts, adapter_opts)}
   end
 
   # Only the documented keys, scalars only, so the report always encodes.
@@ -691,11 +700,16 @@ defmodule TrackExperiment do
   until the experiment ends.
   """
   def add_candidate(%Experiment{} = exp, attrs, opts \\ []) do
-    with :ok <- status_in(reload(exp.id, opts), ["draft", "running", "ready"]) do
-      %Candidate{experiment_id: exp.id}
-      |> Candidate.changeset(normalize(attrs))
-      |> repo(opts).insert()
-    end
+    Multi.new()
+    |> Multi.run(:fresh, fn repo, _ ->
+      lock_status(repo, exp.id, ["draft", "running", "ready"])
+    end)
+    |> Multi.insert(
+      :candidate,
+      Candidate.changeset(%Candidate{experiment_id: exp.id}, normalize(attrs))
+    )
+    |> repo(opts).transaction()
+    |> unwrap(:candidate)
   end
 
   @doc """
@@ -706,14 +720,29 @@ defmodule TrackExperiment do
   """
   def record_candidate_result(%Candidate{} = cand, window, result, attrs \\ %{}, opts \\ [])
       when is_binary(window) and is_map(result) do
-    with :ok <- status_in(reload(cand.experiment_id, opts), ["running", "ready"]) do
-      attrs = normalize(attrs)
-      results = Map.put(cand.results || %{}, window, json_roundtrip(result))
+    attrs = normalize(attrs)
 
-      cand
-      |> Candidate.changeset(Map.put(attrs, "results", results))
-      |> repo(opts).update()
-    end
+    # Merge into the row as stored (locked), not the caller's copy, so a
+    # second window recorded through a stale struct keeps the first.
+    Multi.new()
+    |> Multi.run(:fresh, fn repo, _ ->
+      lock_status(repo, cand.experiment_id, ["running", "ready"])
+    end)
+    |> Multi.run(:candidate, fn repo, _ ->
+      case Candidate |> where([c], c.id == ^cand.id) |> lock("FOR UPDATE") |> repo.one() do
+        nil ->
+          {:error, :not_found}
+
+        current ->
+          results = Map.put(current.results || %{}, window, json_roundtrip(result))
+
+          current
+          |> Candidate.changeset(Map.put(attrs, "results", results))
+          |> repo.update()
+      end
+    end)
+    |> repo(opts).transaction()
+    |> unwrap(:candidate)
   end
 
   # ── internals ──────────────────────────────────────────────────────
@@ -847,12 +876,15 @@ defmodule TrackExperiment do
   end
 
   defp put_tags_step(multi, names) do
+    # Sorted so concurrent writers upsert shared tags in the same order
+    # (no lock-order deadlock).
     names =
-      names
+      (names || [])
       |> Enum.map(&to_string/1)
       |> Enum.map(&String.trim/1)
       |> Enum.reject(&(&1 == ""))
       |> Enum.uniq()
+      |> Enum.sort()
 
     Multi.run(multi, :tags, fn repo, %{experiment: exp} ->
       names

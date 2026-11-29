@@ -573,4 +573,143 @@ defmodule TrackExperiment.RegressionsTest do
       end
     end
   end
+
+  describe "re-review" do
+    test ":zero fills per pair, so a grid pair with 3 real sessions stays insufficient" do
+      arms = [
+        arm("c1", "C1", "control", @va),
+        arm("c2", "C2", "control", @vb),
+        arm("t1", "T1", "treatment", @vc, %{control_arm_id: "c1"}),
+        arm("t2", "T2", "treatment", @vd, %{control_arm_id: "c2"})
+      ]
+
+      runs =
+        for(n <- 0..2, do: [run(@va, n, 0.0), run(@vc, n, 0.5)]) ++
+          for(n <- 0..19, do: [run(@vb, n, 0.0), run(@vd, n, 0.1 + rem(n, 3) / 10)])
+
+      report =
+        Analysis.analyze(exp(arms, %{min_sessions: 5, empty_session: :zero}), List.flatten(runs))
+
+      t1 = Enum.find(report.pairs, &(&1.treatment == "T1"))
+      assert t1.common_sessions == 3
+      assert t1.decision == :insufficient
+      refute report.ready
+    end
+
+    test "recording a second window through a stale candidate struct keeps the first" do
+      {:ok, exp} = TrackExperiment.create_experiment(%{slug: "scr2", title: "s", kind: "screen"})
+      {:ok, exp} = TrackExperiment.start(exp)
+      {:ok, cand} = TrackExperiment.add_candidate(exp, %{label: "X/Y"})
+
+      {:ok, _} = TrackExperiment.record_candidate_result(cand, "screen", %{passed: true})
+      {:ok, _} = TrackExperiment.record_candidate_result(cand, "confirm", %{passed: false})
+
+      assert TestRepo.get!(Candidate, cand.id).results == %{
+               "screen" => %{"passed" => true},
+               "confirm" => %{"passed" => false}
+             }
+    end
+
+    test "caller adapter_opts can't override the locked spec's" do
+      {exp, _, _} = draft(%{analysis_spec: %{min_sessions: 5, adapter_opts: %{churn: "strict"}}})
+      {:ok, exp} = TrackExperiment.start(exp)
+
+      {:ok, snap} =
+        TrackExperiment.snapshot(exp, @opts ++ [adapter_opts: %{churn: "loose", extra: 1}])
+
+      assert snap.report["adapter_opts"]["churn"] == "strict"
+      assert snap.report["adapter_opts"]["extra"] == 1
+    end
+
+    test "min_closes at a look counts only that look's sessions" do
+      arms = [arm("ca", "A", "control", @va), arm("tb", "B", "treatment", @vb)]
+      spec = %{min_sessions: 5, decision_looks: [10, 20], min_closes: 15}
+      runs = for n <- 0..14, do: [run(@va, n, 0.0), run(@vb, n, 0.3 + rem(n, 3) / 10)]
+      pair = hd(Analysis.analyze(exp(arms, spec), List.flatten(runs)).pairs)
+
+      assert pair.look.number == 1
+      assert pair.decision_closes == %{treatment_closes: 10, control_closes: 10}
+      assert pair.decision == :insufficient
+    end
+
+    test "max_sessions without looks caps the decision data" do
+      arms = [arm("ca", "A", "control", @va), arm("tb", "B", "treatment", @vb)]
+
+      runs =
+        for n <- 0..39,
+            do: [run(@va, n, 0.0), run(@vb, n, if(n < 20, do: rem(n, 2) / 10 - 0.05, else: 1.0))]
+
+      pair =
+        hd(
+          Analysis.analyze(exp(arms, %{min_sessions: 5, max_sessions: 20}), List.flatten(runs)).pairs
+        )
+
+      assert pair.decision_stats.n == 20
+      assert pair.decision in [:no_difference, :drop]
+      assert pair.additional_sessions_needed == nil
+    end
+
+    test "additional_sessions_needed is nil once the final look has decided" do
+      arms = [arm("ca", "A", "control", @va), arm("tb", "B", "treatment", @vb)]
+
+      runs =
+        for n <- 0..29,
+            do: [run(@va, n, 0.0), run(@vb, n, 0.02 + if(rem(n, 2) == 0, do: 0.5, else: -0.5))]
+
+      pair =
+        hd(
+          Analysis.analyze(
+            exp(arms, %{min_sessions: 5, decision_looks: [10, 20]}),
+            List.flatten(runs)
+          ).pairs
+        )
+
+      assert pair.look.final
+      assert pair.additional_sessions_needed == nil
+    end
+
+    test "the decision family is the groups plus ungrouped pairs; members are informational" do
+      arms = [
+        arm("ca", "A", "control", @va),
+        arm("tb", "B", "treatment", @vb, %{group: "g"}),
+        arm("tc", "C", "treatment", @vc, %{group: "g"}),
+        arm("td", "D", "treatment", @vd)
+      ]
+
+      runs =
+        series(@va, 0.1, 10) ++
+          series(@vb, 0.3, 10) ++ series(@vc, 0.3, 10) ++ series(@vd, 0.3, 10)
+
+      report =
+        Analysis.analyze(exp(arms, %{min_sessions: 5, multiple_testing: :bonferroni}), runs)
+
+      assert hd(report.groups).adjusted_alpha == 0.05
+      d = Enum.find(report.pairs, &(&1.treatment == "D"))
+      assert d.adjusted_alpha == 0.05
+      refute Map.get(d, :informational)
+      assert Enum.find(report.pairs, &(&1.treatment == "B")).informational
+      assert Enum.map(report.pairs, & &1.treatment) == ["B", "C", "D"]
+    end
+
+    test "a draft can't be given a nil analysis spec; nil tags are fine" do
+      {exp, _, _} = draft()
+      assert {:error, cs} = TrackExperiment.update_experiment(exp, %{analysis_spec: nil})
+      assert errors_on(cs).analysis_spec
+
+      assert {:ok, _} =
+               TrackExperiment.create_experiment(%{
+                 slug: "no-tags",
+                 title: "t",
+                 kind: "observational",
+                 tags: nil
+               })
+    end
+
+    test "removing an arm twice returns an error" do
+      {exp, _, _} = draft()
+      {:ok, c} = TrackExperiment.add_arm(exp, %{label: "C", role: "treatment", control: "A"})
+      {:ok, _} = TrackExperiment.remove_arm(exp, c)
+      assert {:error, :not_found} = TrackExperiment.remove_arm(exp, c)
+    end
+  end
 end
