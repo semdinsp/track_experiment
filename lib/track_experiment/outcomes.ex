@@ -30,7 +30,13 @@ defmodule TrackExperiment.Outcomes do
     * `:version_id` (required) — the arm's `strategy_version_id`.
     * `:value` (required) — the run's metric as a float, chosen by the
       adapter from `spec.metric` / `spec.cost_basis`. `Decimal` is
-      accepted and converted.
+      accepted and converted. Return `nil` for a countable run the
+      metric can't score (e.g. R on a run with no stop) together with an
+      `:excluded_reason` — the library leaves it out of the statistics
+      but counts it per arm (`excluded`, `excluded_reasons`) and warns
+      when more than 10% of an arm's runs are unscored. Don't drop such
+      runs silently.
+    * `:excluded_reason` — why `:value` is `nil` (string or atom).
     * `:session_date` — a `Date`; if present it is the run's session and
       the spec's timezone/date rule is skipped.
     * `:entry_at` / `:exit_at` — `DateTime` (or UTC `NaiveDateTime`);
