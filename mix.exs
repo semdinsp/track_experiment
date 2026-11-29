@@ -4,7 +4,7 @@ defmodule TrackExperiment.MixProject do
   def project do
     [
       app: :track_experiment,
-      version: "0.3.0",
+      version: "0.3.1",
       elixir: "~> 1.17",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -25,7 +25,10 @@ defmodule TrackExperiment.MixProject do
       {:ecto_sql, "~> 3.13"},
       {:uuidv7, "~> 1.0"},
       {:jason, "~> 1.4"},
-      {:trading_core, path: "../trading_core"},
+      # Test-only: asserts Stats keeps TradingCore.Stats.z/1's constants.
+      # Not a runtime dep, so hosts can fetch this library by git tag.
+      {:trading_core, path: "../trading_core", only: :test},
+      {:tzdata, "~> 1.1", only: :test},
       {:postgrex, "~> 0.20", only: :test},
       # The web layer (LiveViews, router macro, embeddable components) is
       # compiled only when the host has LiveView — all three apps do.

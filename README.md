@@ -114,6 +114,11 @@ produce float noise around 1e-17, which isn't a win.
   the pairs exit test pooled. That bound is optimistic, because gaps in
   the same session are correlated.
 
+Under `:stacked`, a group's `common_sessions` still counts distinct
+sessions (that's what floors and decision looks use), while
+`paired.n` counts observations. For example, the exit test's tp-p50
+has 64 sessions and n = 211.
+
 **Decision looks.** Re-checking a fixed bound on every snapshot inflates
 false adoptions. Pre-register when the rule applies, for example
 `decision_looks: [10, 20]`:
@@ -217,8 +222,13 @@ should skip these. This replaces tag-prefix conventions such as `ab:`,
    Creating an experiment fails without it.
 
    Requirements: **Postgres only** (the library uses `ilike`, array
-   columns and `FOR UPDATE`). `trading_core` must be checked out at
-   `../trading_core`, the same layout the apps already use.
+   columns and `FOR UPDATE`). It has no runtime dependency on
+   `trading_core`; it inlines the same z constants. So it works either
+   as a path dependency (`path: "../track_experiment"`) or pinned by git
+   tag (`git: "https://github.com/semdinsp/track_experiment.git", tag:
+   "v0.3.1"`). Before v0.3.1, a git-pinned host needed
+   `override: true` on its own `trading_core` dependency. That's no
+   longer needed.
 
 3. **Migration**:
 
@@ -362,7 +372,7 @@ TrackExperiment.amend(exp, "msg") / note(exp, "msg")
 TrackExperiment.propose_conclusion(exp, %{outcome:, conclusion:}, actor: "claude")
 TrackExperiment.conclude(exp, %{outcome:, conclusion:, learning:}, actor: "user")
 TrackExperiment.abort(exp, "reason")
-TrackExperiment.import_experiment(attrs)          # past experiments, any status, imported: true
+TrackExperiment.import_experiment(attrs)          # past experiments, any status, imported: true; screens may pass candidates: [...]
 
 TrackExperiment.list_experiments(status: "running", tag: "stops", kind: "grid", search: "cooldown")
 TrackExperiment.get_experiment!(id_or_slug)
