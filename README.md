@@ -99,6 +99,21 @@ Reports carry `lcb` / `ucb`: one-sided bounds at the spec's `level`, so
 `lcb` at `:p90` is what `TradingCore.Stats` calls `lcb90`. Under `:z`
 the multipliers are exactly `TradingCore.Stats.z/1`'s.
 
+`level: :p975` gives the two-sided 95% interval: `lcb` and `ucb` are its
+ends. That's the "95% t-interval" in readouts such as the pairs exit
+test.
+
+Sessions won, lost and tied treat a difference within
+`1e-12 × max(1, max |x|)` of zero as a tie. Identical trades in two arms
+produce float noise around 1e-17, which isn't a win.
+
+`group_pooling` sets how a group pools its members:
+
+- `:session_mean` (the default) gives one observation per session.
+- `:stacked` makes every (session, member) gap its own observation, as
+  the pairs exit test pooled. That bound is optimistic, because gaps in
+  the same session are correlated.
+
 **Decision looks.** Re-checking a fixed bound on every snapshot inflates
 false adoptions. Pre-register when the rule applies, for example
 `decision_looks: [10, 20]`:
@@ -228,6 +243,10 @@ should skip these. This replaces tag-prefix conventions such as `ab:`,
    - `supports?/1` (optional) returns `:ok` or `{:error, reason}` for a
      spec's metric and cost basis. Implement it so an unservable spec
      can never be locked in.
+   - The library loads the adapter module (`Code.ensure_loaded?`) before
+     probing these optional callbacks, so they're checked even on a node
+     in interactive mode (`iex -S mix`), where the adapter isn't loaded
+     until its first call.
    - `opts` arrive with **string keys**, including `"compare_from"`
      and `"until"`, so the adapter can limit its query to the window.
    - Keys in the locked `spec.adapter_opts` win over a caller's
@@ -286,7 +305,8 @@ config :track_experiment, :web,
   layout: {MyAppWeb.Layouts, :app},            # gets flash + current_scope
   version_path: "/strategy_versions/:id",      # optional
   actor: {MyAppWeb.ExperimentActor, :name},    # optional: assigns -> who; default current_scope.user.email, else "ui"
-  allow_anonymous: false                       # default; true only for an app whose UI has no login
+  allow_anonymous: false,                      # default; true only for an app whose UI has no login
+  layout_assigns: [:hub_connected]             # optional: extra socket assigns your layout reads
 ```
 
 The pages refuse to render without a signed-in user (`current_scope`)
@@ -349,6 +369,7 @@ TrackExperiment.get_experiment!(id_or_slug)
 TrackExperiment.list_snapshots(exp) / latest_snapshot(exp) / list_events(exp) / children(exp)
 TrackExperiment.experiments_for_version(version_id)   # [%{experiment:, arm:}] — for an "in experiments …" badge
 TrackExperiment.protected_version_ids() / protected?(version_id)
+TrackExperiment.active_experiment_slugs(version_id)   # for "can't retire: arm of …" messages
 TrackExperiment.learnings() / learnings_count() / status_counts()
 TrackExperiment.latest_snapshot_summaries(ids)    # %{id => %{computed_at, sessions, ready, decision_counts}}
 
