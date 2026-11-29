@@ -242,6 +242,69 @@ should skip these. This replaces tag-prefix conventions such as `ab:`,
 
    See the moduledoc for an example.
 
+## UI pages
+
+The library ships the pages, so every app shows experiments the same way
+and in its own layout.
+
+**Pages:**
+
+- `/experiments`: the list. It has status tabs with counts, search,
+  and kind and tag filters, plus each experiment's latest readout.
+- `/experiments/:slug`: one experiment. It shows:
+  - the locked pre-registration and the analysis spec;
+  - a decision table (paired mean, decision bound at the current look,
+    sessions won and lost, alpha used, sessions still needed,
+    decision);
+  - a trend chart per judged item across snapshots;
+  - arms linked to their versions, health warnings and screen
+    candidates;
+  - lineage, the event log and the snapshot history.
+
+  This page is also where **the user** concludes (optionally starting
+  from an agent's proposal), aborts, starts a draft, takes a snapshot,
+  previews without storing, and adds notes.
+- `/experiments/learnings`: every concluded experiment's lasting rule,
+  with a filter.
+
+**Embeds:**
+
+- `TrackExperiment.Web.ExperimentsCard`: a card for the Settings page,
+  with counts by status, a "ready to decide" nudge and links.
+- `TrackExperiment.Web.VersionExperiments`: "in experiments …" badges
+  for a strategy version's page.
+
+Mounting takes four small changes in the host:
+
+```elixir
+# router.ex — inside the live_session that already does the app's auth
+import TrackExperiment.Web.Router
+track_experiment_routes "/experiments"
+
+# config.exs
+config :track_experiment, :web,
+  layout: {MyAppWeb.Layouts, :app},            # gets flash + current_scope
+  version_path: "/strategy_versions/:id",      # optional
+  actor: {MyAppWeb.ExperimentActor, :name}     # optional: assigns -> who; default current_scope.user.email, else "ui"
+```
+
+```css
+/* assets/css/app.css: let Tailwind see the library's classes */
+@source "../../../track_experiment/lib";
+```
+
+```heex
+<%!-- settings page --%>
+<.live_component module={TrackExperiment.Web.ExperimentsCard} id="experiments-card" />
+<%!-- strategy version page --%>
+<.live_component module={TrackExperiment.Web.VersionExperiments} id="version-experiments" version_id={@version.id} />
+```
+
+The pages use the workspace's Dark Pool classes: `font-data`, the
+daisyUI tokens, and square, bordered surfaces. Snapshots and previews
+run with `start_async`, so a slow adapter never blocks the page. The
+web layer compiles only when the host has `phoenix_live_view`.
+
 ## API overview
 
 ```elixir
@@ -281,7 +344,4 @@ mix test      # needs a local Postgres (postgres/postgres); creates track_experi
 
 ## Not built yet
 
-- LiveView pages: an `/experiments` list, an experiment detail page, a
-  Learnings page, a Settings card, and a version badge. These will be
-  built once the first app is integrated.
 - Rule-based follow-up suggestions.
