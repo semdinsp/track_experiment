@@ -437,7 +437,16 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
                   <td class="text-xs">{arm.group || "—"}</td>
                   <td><.version_link id={arm.strategy_version_id} /></td>
                   <td class="max-w-xs text-xs text-base-content/70">{arm.change_description || "—"}</td>
-                  <td class="text-right font-data">{fmt(num(s["closes"]))}</td>
+                  <td class="text-right font-data">
+                    {fmt(num(s["closes"]))}
+                    <span
+                      :if={(num(s["excluded"]) || 0) > 0}
+                      class="block text-[10px] text-warning"
+                      title={excluded_title(s["excluded_reasons"])}
+                    >
+                      +{s["excluded"]} unscored
+                    </span>
+                  </td>
                   <td class="text-right font-data">{fmt(num(s["sessions_traded"]))}</td>
                   <td class="text-right font-data">{fmt(num(s["mean_session"]))}</td>
                   <td class="text-right font-data">{fmt(num(s["lcb"]))}</td>
@@ -814,6 +823,11 @@ if Code.ensure_loaded?(Phoenix.LiveView) do
 
     defp arm_stat(report, arm_id),
       do: Enum.find(list(report["arms"]), %{}, &(is_map(&1) and &1["id"] == arm_id))
+
+    defp excluded_title(reasons) when is_map(reasons),
+      do: Enum.map_join(reasons, ", ", fn {r, n} -> "#{text(r)}: #{n}" end)
+
+    defp excluded_title(_), do: nil
 
     defp ready_text(%{"ready" => true}), do: "yes"
     defp ready_text(%{"ready" => false}), do: "no"

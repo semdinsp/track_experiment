@@ -14,6 +14,9 @@ defmodule TrackExperiment.Health do
     * `:not_diverged` — a pair whose per-session differences are all
       exactly zero over `@dead_after`+ sessions (the arms haven't
       diverged yet, e.g. a roll rule that only bites later).
+    * `:excluded_runs` — more than `@excluded_share` of an arm's
+      countable runs came back unscored (value `nil`, e.g. an R metric on
+      a run with no stop), so the readout rests on a subset.
     * `:unmatched_runs` — the adapter returned runs whose version id is
       no arm's (often a raw-binary or differently formatted id), so they
       were left out of the readout.
@@ -25,6 +28,7 @@ defmodule TrackExperiment.Health do
   """
 
   @dead_after 3
+  @excluded_share 0.10
 
   @doc """
   `report` is `TrackExperiment.Analysis.analyze/3`'s output; `arms` the
@@ -33,6 +37,7 @@ defmodule TrackExperiment.Health do
   """
   def check(report, arms, version_states) do
     no_trades(report) ++
+      excluded(report) ++
       unmatched(report) ++
       inactive(arms, version_states) ++
       duplicates(arms) ++
@@ -54,6 +59,24 @@ defmodule TrackExperiment.Health do
     else
       []
     end
+  end
+
+  defp excluded(%{arms: arm_stats}) do
+    arm_stats
+    |> Enum.filter(fn a ->
+      ex = Map.get(a, :excluded, 0)
+      total = ex + a.closes
+      total > 0 and ex / total > @excluded_share
+    end)
+    |> Enum.map(fn a ->
+      reasons = a.excluded_reasons |> Enum.map_join(", ", fn {r, n} -> "#{r} #{n}" end)
+
+      warning(
+        :excluded_runs,
+        a.label,
+        "#{a.excluded} of #{a.excluded + a.closes} runs unscored (#{reasons})"
+      )
+    end)
   end
 
   defp unmatched(%{unmatched_runs: n}) when is_integer(n) and n > 0,

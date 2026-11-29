@@ -243,16 +243,21 @@ defmodule TrackExperiment do
   @doc """
   `MapSet` of strategy version ids that are arms of a running or ready
   experiment. Retire/promote/lifecycle jobs should leave these alone.
+
+  Safe to call before the library's migration has run: a missing table
+  logs a warning and returns an empty set (any other error raises).
+  `protected?/2` and `active_experiment_slugs/2` behave the same way.
   """
   def protected_version_ids(opts \\ []) do
-    from(a in Arm,
-      join: e in assoc(a, :experiment),
-      where: e.status in ^Experiment.active_statuses() and not is_nil(a.strategy_version_id),
-      distinct: true,
-      select: a.strategy_version_id
-    )
-    |> repo(opts).all()
-    |> MapSet.new()
+    query =
+      from(a in Arm,
+        join: e in assoc(a, :experiment),
+        where: e.status in ^Experiment.active_statuses() and not is_nil(a.strategy_version_id),
+        distinct: true,
+        select: a.strategy_version_id
+      )
+
+    protection_read(opts, MapSet.new(), fn repo -> query |> repo.all() |> MapSet.new() end)
   end
 
   @doc """
@@ -263,14 +268,16 @@ defmodule TrackExperiment do
   def active_experiment_slugs(version_id, opts \\ []) do
     case Ecto.UUID.cast(version_id) do
       {:ok, vid} ->
-        from(a in Arm,
-          join: e in assoc(a, :experiment),
-          where: e.status in ^Experiment.active_statuses() and a.strategy_version_id == ^vid,
-          distinct: true,
-          order_by: e.slug,
-          select: e.slug
-        )
-        |> repo(opts).all()
+        query =
+          from(a in Arm,
+            join: e in assoc(a, :experiment),
+            where: e.status in ^Experiment.active_statuses() and a.strategy_version_id == ^vid,
+            distinct: true,
+            order_by: e.slug,
+            select: e.slug
+          )
+
+        protection_read(opts, [], &query_all(&1, query))
 
       :error ->
         []
@@ -281,16 +288,75 @@ defmodule TrackExperiment do
   def protected?(version_id, opts \\ []) do
     case Ecto.UUID.cast(version_id) do
       {:ok, vid} ->
-        from(a in Arm,
-          join: e in assoc(a, :experiment),
-          where: e.status in ^Experiment.active_statuses() and a.strategy_version_id == ^vid
-        )
-        |> repo(opts).exists?()
+        query =
+          from(a in Arm,
+            join: e in assoc(a, :experiment),
+            where: e.status in ^Experiment.active_statuses() and a.strategy_version_id == ^vid
+          )
+
+        protection_read(opts, false, &query_exists?(&1, query))
 
       :error ->
         false
     end
   end
+
+  defp query_all(repo, query), do: repo.all(query)
+  defp query_exists?(repo, query), do: repo.exists?(query)
+
+  # The protection reads run inside hosts' retire/promote paths, which can
+  # execute after a deploy but before the library's migration. A missing
+  # table then means "nothing is protected yet": return `empty`, log, and
+  # carry on. Only undefined_table is caught; any other error raises.
+  #
+  # Inside a host transaction a failed statement would abort it (Ecto's
+  # nested `transaction/1` is not a savepoint), so the read gets an
+  # explicit SAVEPOINT there and is rolled back to it on error.
+  @savepoint "track_experiment_protection"
+
+  defp protection_read(opts, empty, fun) do
+    repo = repo(opts)
+
+    if repo.in_transaction?() do
+      repo.query!("SAVEPOINT #{@savepoint}")
+
+      try do
+        result = fun.(repo)
+        repo.query!("RELEASE SAVEPOINT #{@savepoint}")
+        result
+      rescue
+        e ->
+          repo.query!("ROLLBACK TO SAVEPOINT #{@savepoint}")
+          missing_table_or_reraise(e, empty, __STACKTRACE__)
+      end
+    else
+      try do
+        fun.(repo)
+      rescue
+        e -> missing_table_or_reraise(e, empty, __STACKTRACE__)
+      end
+    end
+  end
+
+  defp missing_table_or_reraise(e, empty, stacktrace) do
+    if undefined_table?(e) do
+      Logger.warning(
+        "TrackExperiment: experiment tables missing (migration not run yet?) — " <>
+          "treating no versions as protected"
+      )
+
+      empty
+    else
+      reraise e, stacktrace
+    end
+  end
+
+  # Postgrex isn't a runtime dependency of the library, so match the
+  # struct by name rather than by module.
+  defp undefined_table?(%{__struct__: Postgrex.Error, postgres: %{code: :undefined_table}}),
+    do: true
+
+  defp undefined_table?(_), do: false
 
   @doc "Concluded experiments that recorded a `learning`, newest first."
   def learnings(opts \\ []) do

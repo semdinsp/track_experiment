@@ -54,7 +54,12 @@ defmodule TrackExperiment.Analysis do
     {matched, unmatched} =
       Enum.split_with(runs, &MapSet.member?(arm_vids, Sessions.normalize_id(&1.version_id)))
 
-    raw = Sessions.group(matched, spec, from: experiment.compare_from, until: until)
+    # Countable runs the adapter couldn't score (value nil, e.g. an R metric
+    # on a run with no stop) are counted per arm, not silently dropped.
+    {scored, unscored} = Enum.split_with(matched, &(not is_nil(&1.value)))
+    excluded = excluded_by_version(unscored, spec, experiment.compare_from, until)
+
+    raw = Sessions.group(scored, spec, from: experiment.compare_from, until: until)
     judged_vids = judged_version_ids(arms)
 
     # Under :pair alignment, empty sessions are filled per pair (from that
@@ -66,7 +71,7 @@ defmodule TrackExperiment.Analysis do
         :all_arms -> raw |> fill_empty(judged_vids, spec.empty_session) |> align(judged_vids)
       end
 
-    arm_stats = Enum.map(arms, &arm_summary(&1, grouped, raw, spec))
+    arm_stats = Enum.map(arms, &arm_summary(&1, grouped, raw, excluded, spec))
     by_arm_id = Map.new(arm_stats, &{&1.id, &1})
 
     raw_pairs =
@@ -117,6 +122,36 @@ defmodule TrackExperiment.Analysis do
       ready: ready,
       sessions: judged |> Enum.map(& &1.common_sessions) |> Enum.min(fn -> 0 end)
     }
+  end
+
+  # ── excluded runs ──────────────────────────────────────────────────
+
+  # %{version_id => %{reason => count}} for unscored runs in the window.
+  # A run that can't be dated is counted too (it was still countable).
+  defp excluded_by_version(unscored, spec, from, until) do
+    unscored
+    |> Enum.filter(fn run ->
+      case safe_session_date(run, spec) do
+        nil -> true
+        date -> in_window?(date, from, until)
+      end
+    end)
+    |> Enum.group_by(
+      &Sessions.normalize_id(&1.version_id),
+      &to_string(Map.get(&1, :excluded_reason) || "unscored")
+    )
+    |> Map.new(fn {vid, reasons} -> {vid, Enum.frequencies(reasons)} end)
+  end
+
+  defp safe_session_date(run, spec) do
+    Sessions.session_date(run, spec)
+  rescue
+    ArgumentError -> nil
+  end
+
+  defp in_window?(date, from, until) do
+    (is_nil(from) or Date.compare(date, from) != :lt) and
+      (is_nil(until) or Date.compare(date, until) != :gt)
   end
 
   # ── session sets ───────────────────────────────────────────────────
@@ -185,8 +220,9 @@ defmodule TrackExperiment.Analysis do
 
   # ── arms ───────────────────────────────────────────────────────────
 
-  defp arm_summary(%Arm{} = arm, grouped, raw, spec) do
+  defp arm_summary(%Arm{} = arm, grouped, raw, excluded, spec) do
     vid = Sessions.normalize_id(arm.strategy_version_id)
+    arm_excluded = Map.get(excluded, vid, %{})
     data = Map.get(grouped, vid, @empty)
     raw_data = Map.get(raw, vid, @empty)
     values = data.by_session |> Enum.sort_by(&elem(&1, 0), Date) |> Enum.map(&elem(&1, 1))
@@ -211,6 +247,8 @@ defmodule TrackExperiment.Analysis do
       first_session: List.first(dates),
       last_session: List.last(dates),
       exit_reasons: raw_data.exit_reasons,
+      excluded: arm_excluded |> Map.values() |> Enum.sum(),
+      excluded_reasons: arm_excluded,
       by_session: data.by_session,
       closes_by_session: data.closes_by_session
     }
