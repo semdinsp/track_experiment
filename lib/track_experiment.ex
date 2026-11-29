@@ -148,8 +148,13 @@ defmodule TrackExperiment do
   def get_experiment(id_or_slug, opts \\ []) do
     query =
       case Ecto.UUID.cast(id_or_slug) do
-        {:ok, uuid} -> where(Experiment, [e], e.id == ^uuid)
-        :error -> where(Experiment, [e], e.slug == ^id_or_slug)
+        {:ok, uuid} ->
+          where(Experiment, [e], e.id == ^uuid)
+
+        :error ->
+          where(Experiment, [e], e.slug == ^id_or_slug)
+          # (Slugs can't look like UUIDs — the changeset refuses them — so
+          # this lookup is unambiguous.)
       end
 
     query |> preload(^@preloads) |> repo(opts).one()
@@ -374,15 +379,27 @@ defmodule TrackExperiment do
   timezone — the start day's earlier runs never count — and locks the
   pre-registration. `opts`: `:actor`, `:today` (a `Date` in the session
   timezone, for tests).
+
+  Refuses to lock a spec the adapter can't read out (optional
+  `c:TrackExperiment.Outcomes.supports?/1`) and arms whose version is
+  missing, retired or deleted (optional `version_states/1`).
+
+  A `compare_from` on or before the start date is allowed (backfills),
+  but the `started` event records `retrospective: true` and how many
+  sessions before the start count, so the readout's pre-registration
+  claim can be judged.
   """
   def start(%Experiment{} = exp, opts \\ []) do
     exp
     |> guarded(["draft"], opts, fn fresh ->
       fresh = repo(opts).preload(fresh, :arms, force: true)
 
-      with :ok <- startable?(fresh) do
-        compare_from =
-          fresh.compare_from || Date.add(local_today(fresh.analysis_spec, opts), 1)
+      with :ok <- startable?(fresh),
+           :ok <- adapter_supports?(fresh.analysis_spec, opts),
+           :ok <- arms_available?(fresh, opts) do
+        today = local_today(fresh.analysis_spec, opts)
+        compare_from = fresh.compare_from || Date.add(today, 1)
+        retrospective = Date.compare(compare_from, today) != :gt
 
         cs =
           Experiment.status_changeset(fresh, %{
@@ -391,10 +408,65 @@ defmodule TrackExperiment do
             compare_from: compare_from
           })
 
-        {:ok, cs, {"started", "compare from #{compare_from}", %{}}}
+        data =
+          if retrospective,
+            do: %{retrospective: true, days_before_start: Date.diff(today, compare_from) + 1},
+            else: %{retrospective: false}
+
+        message =
+          "compare from #{compare_from}" <>
+            if(retrospective,
+              do: " (retrospective: includes data observed before start)",
+              else: ""
+            )
+
+        {:ok, cs, {"started", message, data}}
       end
     end)
     |> transact(opts)
+  end
+
+  # Optional checks: skipped when no adapter is configured yet.
+  defp optional_outcomes(opts),
+    do: Keyword.get(opts, :outcomes) || Application.get_env(:track_experiment, :outcomes)
+
+  defp adapter_supports?(spec, opts) do
+    adapter = optional_outcomes(opts)
+
+    if adapter && function_exported?(adapter, :supports?, 1) do
+      case adapter.supports?(spec) do
+        :ok -> :ok
+        {:error, reason} -> {:error, {:unsupported_spec, reason}}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp arms_available?(%Experiment{arms: arms}, opts) do
+    adapter = optional_outcomes(opts)
+    ids = arms |> Enum.map(& &1.strategy_version_id) |> Enum.reject(&is_nil/1)
+
+    if adapter != nil and ids != [] and function_exported?(adapter, :version_states, 1) do
+      states =
+        ids |> Enum.map(&Sessions.normalize_id/1) |> adapter.version_states() |> sanitize_states()
+
+      Enum.find_value(arms, :ok, fn arm ->
+        state =
+          arm.strategy_version_id &&
+            Map.get(states, Sessions.normalize_id(arm.strategy_version_id))
+
+        cond do
+          is_nil(arm.strategy_version_id) -> nil
+          is_nil(state) -> {:error, {:arm_unavailable, arm.label, :missing}}
+          Map.get(state, :deleted?) -> {:error, {:arm_unavailable, arm.label, :deleted}}
+          Map.get(state, :retired?) -> {:error, {:arm_unavailable, arm.label, :retired}}
+          true -> nil
+        end
+      end)
+    else
+      :ok
+    end
   end
 
   defp startable?(%Experiment{kind: kind}) when kind in ~w(screen observational), do: :ok
@@ -428,14 +500,17 @@ defmodule TrackExperiment do
     do: Enum.any?(arms, &(&1.id == id and &1.role == "control"))
 
   @doc """
-  Record something about a started experiment without editing its
-  pre-registration (an `amendment` event).
+  Record something about a running or ready experiment without editing
+  its pre-registration (an `amendment` event). Drafts are simply edited;
+  ended experiments use `note/3`.
   """
   def amend(%Experiment{} = exp, message, opts \\ []) when is_binary(message) do
-    add_event(exp, "amendment", message, opts)
+    with :ok <- status_in(reload(exp.id, opts), ["running", "ready"]) do
+      add_event(exp, "amendment", message, opts)
+    end
   end
 
-  @doc "Append a free note event."
+  @doc "Append a free note event (any status, e.g. a post-mortem)."
   def note(%Experiment{} = exp, message, opts \\ []) when is_binary(message) do
     add_event(exp, "note", message, opts)
   end
@@ -530,12 +605,83 @@ defmodule TrackExperiment do
   @doc """
   Compute the readout now without storing it: `{:ok, report}`. Works in
   any status. Uses the experiment as stored, not the caller's struct.
-  `opts`: `:until` (`Date`; default the last completed session in the
-  spec's timezone), `:today`, `:adapter_opts` (map), `:outcomes`, `:repo`.
+
+  `opts`:
+    * `:until` — a `Date`, or `:last_closed` (the default): today in the
+      spec's timezone once the session has closed, else yesterday. The
+      close time is `config :track_experiment, session_close: ~T[16:15:00]`
+      (local to the spec's timezone; that is the default).
+    * `:now` (a `DateTime`) / `:today` (a `Date`) — clock overrides.
+    * `:adapter_opts` (map), `:outcomes`, `:repo`.
   """
   def preview(%Experiment{id: id}, opts \\ []) do
     exp = reload(id, opts)
     build_report(exp, opts)
+  end
+
+  @doc """
+  The readout for experiment attrs that are **not** stored — same shape
+  as `create_experiment/2`'s attrs (arms with `control:` labels). Writes
+  nothing, so it's safe on a live node, e.g. to check a proposed
+  experiment or a parity readout before asking to create it. Returns
+  `{:error, changeset | reason}` on invalid attrs.
+  """
+  def preview_attrs(attrs, opts \\ []) do
+    attrs = normalize(attrs)
+    {arms, attrs} = Map.pop(attrs, "arms", [])
+
+    with {:ok, exp} <- Ecto.Changeset.apply_action(Experiment.create_changeset(attrs), :validate),
+         {:ok, arms} <- unsaved_arms(arms) do
+      # A throwaway id: nothing is stored, but queries such as the
+      # role-conflict check need a non-nil id to exclude "this" experiment.
+      build_report(%{exp | id: Ecto.UUID.generate(), arms: arms, candidates: []}, opts)
+    end
+  end
+
+  defp unsaved_arms(arms) do
+    arms = Enum.map(arms, &normalize/1)
+
+    built =
+      Enum.map(arms, fn attrs ->
+        cs =
+          Arm.changeset(
+            %Arm{id: Ecto.UUID.generate()},
+            Map.drop(attrs, ["control", "control_arm_id"])
+          )
+
+        {attrs, cs}
+      end)
+
+    case Enum.find(built, fn {_a, cs} -> not cs.valid? end) do
+      {_a, cs} ->
+        {:error, cs}
+
+      nil ->
+        structs = Enum.map(built, fn {a, cs} -> {a, Ecto.Changeset.apply_changes(cs)} end)
+        by_label = Map.new(structs, fn {_a, arm} -> {arm.label, arm} end)
+
+        Enum.reduce_while(structs, {:ok, []}, fn {a, arm}, {:ok, acc} ->
+          label = a["control"]
+
+          cond do
+            is_nil(label) ->
+              {:cont, {:ok, [arm | acc]}}
+
+            match?(%Arm{role: "control"}, by_label[label]) ->
+              {:cont, {:ok, [%{arm | control_arm_id: by_label[label].id} | acc]}}
+
+            Map.has_key?(by_label, label) ->
+              {:halt, {:error, {:control_label_not_a_control, label}}}
+
+            true ->
+              {:halt, {:error, {:unknown_control_label, label}}}
+          end
+        end)
+        |> case do
+          {:ok, arms} -> {:ok, Enum.reverse(arms)}
+          err -> err
+        end
+    end
   end
 
   @doc """
@@ -586,7 +732,13 @@ defmodule TrackExperiment do
   defp build_report(%Experiment{} = exp, opts) do
     adapter = outcomes(opts)
     spec = exp.analysis_spec
-    until = Keyword.get_lazy(opts, :until, fn -> Date.add(local_today(spec, opts), -1) end)
+
+    until =
+      case Keyword.get(opts, :until, :last_closed) do
+        :last_closed -> last_closed_session(spec, opts)
+        %Date{} = d -> d
+        nil -> nil
+      end
 
     version_ids =
       exp.arms
@@ -938,6 +1090,24 @@ defmodule TrackExperiment do
       message: message,
       data: data
     })
+  end
+
+  @default_close ~T[16:15:00]
+
+  # Today in the session timezone once today's session has closed
+  # (configurable `:session_close`), otherwise yesterday. With only a
+  # `:today` override (tests), yesterday.
+  defp last_closed_session(spec, opts) do
+    case {opts[:now], opts[:today]} do
+      {nil, %Date{} = today} ->
+        Date.add(today, -1)
+
+      {now, _} ->
+        local = (now || DateTime.utc_now()) |> DateTime.shift_zone!(spec.session_timezone)
+        close = Application.get_env(:track_experiment, :session_close, @default_close)
+        date = DateTime.to_date(local)
+        if Time.compare(DateTime.to_time(local), close) == :lt, do: Date.add(date, -1), else: date
+    end
   end
 
   defp local_today(spec, opts) do

@@ -712,4 +712,105 @@ defmodule TrackExperiment.RegressionsTest do
       assert {:error, :not_found} = TrackExperiment.remove_arm(exp, c)
     end
   end
+
+  describe "integration gaps (trading_options_sim)" do
+    test "preview_attrs reads out unsaved attrs and writes nothing" do
+      {a, b} = {uuid(), uuid()}
+
+      attrs = %{
+        slug: "dry-run",
+        title: "t",
+        kind: "paired_ab",
+        compare_from: day(0),
+        analysis_spec: %{min_sessions: 5},
+        arms: [
+          %{label: "A", role: "control", strategy_version_id: a},
+          %{label: "B", role: "treatment", control: "A", strategy_version_id: b}
+        ]
+      }
+
+      runs = series(a, 0.1, 6) ++ series(b, 0.3, 6)
+      assert {:ok, report} = TrackExperiment.preview_attrs(attrs, runs_opts(runs))
+      assert [%{treatment: "B", control: "A", common_sessions: 6}] = report.pairs
+      assert TrackExperiment.get_experiment("dry-run") == nil
+
+      bad = put_in(attrs, [:arms, Access.at(1), :control], "Z")
+      assert {:error, {:unknown_control_label, "Z"}} = TrackExperiment.preview_attrs(bad, @opts)
+
+      assert {:error, %Ecto.Changeset{}} =
+               TrackExperiment.preview_attrs(%{attrs | kind: "nope"}, @opts)
+    end
+
+    test "start refuses a spec the adapter can't read out" do
+      {exp, _, _} = draft(%{analysis_spec: %{min_sessions: 5, metric: "sharpe"}})
+
+      assert {:error, {:unsupported_spec, {:unsupported_metric, "sharpe"}}} =
+               TrackExperiment.start(exp, @opts)
+
+      assert TrackExperiment.get_experiment!(exp.id).status == "draft"
+    end
+
+    test "start refuses an arm whose version is retired, deleted or missing" do
+      {exp, a, b} = draft()
+      put_version_states(%{a => %{active?: true}, b => %{retired?: true}})
+      assert {:error, {:arm_unavailable, "B", :retired}} = TrackExperiment.start(exp, @opts)
+
+      put_version_states(%{a => %{active?: true}})
+      assert {:error, {:arm_unavailable, "B", :missing}} = TrackExperiment.start(exp, @opts)
+
+      # Inactive (not yet activated) is fine.
+      put_version_states(%{a => %{active?: false}, b => %{active?: false}})
+      assert {:ok, %{status: "running"}} = TrackExperiment.start(exp, @opts)
+    end
+
+    test "a compare_from on or before the start date is flagged retrospective" do
+      {exp, _, _} = draft(%{compare_from: ~D[2026-11-27]})
+      {:ok, exp} = TrackExperiment.start(exp, @opts ++ [today: ~D[2026-11-29]])
+      [event | _] = TrackExperiment.list_events(exp)
+      assert event.kind == "started"
+      assert event.data == %{"retrospective" => true, "days_before_start" => 3}
+
+      {fwd, _, _} = draft(%{compare_from: ~D[2026-12-01]})
+      {:ok, fwd} = TrackExperiment.start(fwd, @opts ++ [today: ~D[2026-11-29]])
+      assert hd(TrackExperiment.list_events(fwd)).data == %{"retrospective" => false}
+    end
+
+    test "amend needs a running or ready experiment; note works in any status" do
+      {exp, _, _} = draft()
+      assert {:error, {:bad_status, "draft"}} = TrackExperiment.amend(exp, "x")
+      assert {:ok, _} = TrackExperiment.note(exp, "draft note")
+
+      {:ok, exp} = TrackExperiment.start(exp)
+      assert {:ok, _} = TrackExperiment.amend(exp, "contract drift on B")
+      {:ok, exp} = TrackExperiment.conclude(exp, %{outcome: "dropped"})
+      assert {:error, {:bad_status, "concluded"}} = TrackExperiment.amend(exp, "late")
+      assert {:ok, _} = TrackExperiment.note(exp, "post-mortem")
+    end
+
+    test "slugs can't look like UUIDs" do
+      assert {:error, cs} =
+               TrackExperiment.create_experiment(%{
+                 slug: uuid(),
+                 title: "t",
+                 kind: "observational"
+               })
+
+      assert errors_on(cs).slug
+    end
+
+    test "until defaults to the last closed session in the spec's timezone" do
+      {exp, _, _} = draft()
+      {:ok, exp} = TrackExperiment.start(exp)
+      base = [outcomes: TrackExperiment.FakeOutcomes]
+
+      # 16:00 New York (before the 16:15 close) → yesterday; 16:30 → today.
+      {:ok, before} = TrackExperiment.preview(exp, base ++ [now: ~U[2026-12-02 21:00:00Z]])
+      {:ok, aft} = TrackExperiment.preview(exp, base ++ [now: ~U[2026-12-02 21:30:00Z]])
+      assert before.window.until == ~D[2026-12-01]
+      assert aft.window.until == ~D[2026-12-02]
+
+      {:ok, explicit} = TrackExperiment.preview(exp, base ++ [until: ~D[2026-12-10]])
+      assert explicit.window.until == ~D[2026-12-10]
+    end
+  end
 end

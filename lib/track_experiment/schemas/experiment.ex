@@ -161,6 +161,12 @@ defmodule TrackExperiment.Schemas.Experiment do
       message: "letters, digits and : . _ - only"
     )
     |> validate_length(:slug, max: 120)
+    |> validate_change(:slug, fn :slug, slug ->
+      case Ecto.UUID.cast(slug) do
+        {:ok, _} -> [slug: "can't look like a UUID (ids and slugs share one lookup)"]
+        :error -> []
+      end
+    end)
     |> validate_inclusion(:kind, @kinds)
     |> unique_constraint(:slug)
   end

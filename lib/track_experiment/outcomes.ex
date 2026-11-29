@@ -77,5 +77,13 @@ defmodule TrackExperiment.Outcomes do
   """
   @callback version_states(version_ids :: [binary()]) :: %{binary() => version_state()}
 
-  @optional_callbacks version_states: 1
+  @doc """
+  Whether the adapter can read out `spec` (its `metric` / `cost_basis` /
+  `adapter_opts`). Checked by `TrackExperiment.start/2` so a spec the
+  adapter can't serve is never locked in — `{:error, reason}` refuses
+  the start.
+  """
+  @callback supports?(spec :: TrackExperiment.Schemas.AnalysisSpec.t()) :: :ok | {:error, term()}
+
+  @optional_callbacks version_states: 1, supports?: 1
 end

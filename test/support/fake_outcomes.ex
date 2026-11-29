@@ -20,4 +20,9 @@ defmodule TrackExperiment.FakeOutcomes do
       states -> states
     end
   end
+
+  @impl true
+  def supports?(%{metric: metric}) do
+    if metric in ["r", "return_bps"], do: :ok, else: {:error, {:unsupported_metric, metric}}
+  end
 end
