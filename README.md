@@ -354,10 +354,33 @@ TrackExperiment.latest_snapshot_summaries(ids)    # %{id => %{computed_at, sessi
 
 TrackExperiment.add_candidate(exp, %{label:, symbols:, group:})
 TrackExperiment.record_candidate_result(candidate, "screen", %{passed: true, ...}, %{verdict: "passed"})
+
+TrackExperiment.snapshot_all(opts)               # daily job: %{ok: [slug], skipped: [{slug, :snapshot_in_progress}], failed: [{slug, reason}]}
+
+TrackExperiment.Json.experiment(exp, latest: summary)   # JSON-safe maps for MCP/API replies
+TrackExperiment.Json.snapshot(snap, report: false)
+TrackExperiment.Json.event(event) / Json.candidate(c) / Json.safe(any_term)
 ```
 
 `TrackExperiment.Stats` and `TrackExperiment.Analysis.analyze/3` are
 pure and can be called directly.
+
+### Host building blocks
+
+These cover what every host would otherwise write itself:
+
+- **Daily snapshot job.** An Oban worker's whole body can be
+  `TrackExperiment.snapshot_all()`. It snapshots every running and
+  ready experiment, isolates failures (logged, counted, never fatal),
+  and reports concurrent snapshots as `skipped`. Its `until` defaults
+  to the last closed session. Use `max_attempts: 1`, because retrying
+  the whole job would store a second snapshot for every experiment the
+  run already wrote.
+- **Agent tool replies.** `TrackExperiment.Json` turns experiments,
+  arms, candidates, events, snapshots and preview reports into maps
+  Jason can encode: ISO dates, Decimal strings, unloaded associations as
+  `nil` or `[]`, and controls named by label. The host's MCP tools then
+  only parse their arguments and choose an actor.
 
 ## Development
 
