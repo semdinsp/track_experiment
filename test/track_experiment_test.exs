@@ -297,10 +297,8 @@ defmodule TrackExperimentTest do
       assert {:error, cs} = TrackExperiment.conclude(exp, %{conclusion: "?"})
       assert errors_on(cs).outcome
 
-      {:ok, exp} =
-        TrackExperiment.conclude(
-          exp,
-          %{outcome: "dropped", conclusion: "B worse", learning: "Keep SL10"}, actor: "user")
+      decision = %{outcome: "dropped", conclusion: "B worse", learning: "Keep SL10"}
+      {:ok, exp} = TrackExperiment.conclude(exp, decision, actor: "user")
 
       assert exp.status == "concluded"
       assert exp.concluded_by == "user"
