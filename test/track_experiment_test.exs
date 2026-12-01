@@ -467,6 +467,97 @@ defmodule TrackExperimentTest do
     end
   end
 
+  describe "create with candidates" do
+    test "a screen's candidates are stored with the draft" do
+      {:ok, exp} =
+        TrackExperiment.create_experiment(%{
+          slug: "new-pairs-xxvi-2026-11-30",
+          title: "New pairs XXVI",
+          kind: "screen",
+          candidates: [
+            %{label: "ORLY/AZO", symbols: ["ORLY", "AZO"], group: "consumer"},
+            %{"label" => "PLD/PSA", "symbols" => ["PLD", "PSA"], "group" => "reit"}
+          ]
+        })
+
+      assert exp.status == "draft"
+      assert exp.candidates |> Enum.map(& &1.label) |> Enum.sort() == ["ORLY/AZO", "PLD/PSA"]
+      assert Enum.all?(exp.candidates, &(&1.verdict == "pending"))
+
+      # They count once the screen runs: two pending candidates, not zero.
+      {:ok, exp} = TrackExperiment.start(exp)
+      {:ok, snap} = TrackExperiment.snapshot(exp, @opts)
+      assert snap.report["screen"]["candidates"] == 2
+      assert snap.report["screen"]["pending"] == 2
+    end
+
+    test "an invalid, duplicate or pre-judged candidate writes nothing" do
+      for candidates <- [
+            [%{label: "A/B"}, %{symbols: ["C"]}],
+            [%{label: "A/B"}, %{label: "A/B"}],
+            [%{label: "A/B", verdict: "passed"}],
+            [%{label: "A/B", results: %{screen: %{passed: true}}}],
+            [%{label: "A/B", strategy_version_id: uuid()}]
+          ] do
+        assert {:error, %Ecto.Changeset{}} =
+                 TrackExperiment.create_experiment(%{
+                   slug: "bad-screen",
+                   title: "t",
+                   kind: "screen",
+                   candidates: candidates
+                 })
+
+        assert TrackExperiment.get_experiment("bad-screen") == nil
+      end
+    end
+  end
+
+  describe "candidates outside a screen" do
+    test "create_experiment and add_candidate refuse them on other kinds" do
+      assert {:error, {:candidates_only_for_screens, "observational"}} =
+               TrackExperiment.create_experiment(%{
+                 slug: "obs",
+                 title: "t",
+                 kind: "observational",
+                 candidates: [%{label: "A/B"}]
+               })
+
+      assert TrackExperiment.get_experiment("obs") == nil
+
+      {:ok, exp} =
+        TrackExperiment.create_experiment(%{slug: "obs", title: "t", kind: "observational"})
+
+      assert {:error, {:candidates_only_for_screens, "observational"}} =
+               TrackExperiment.add_candidate(exp, %{label: "A/B"})
+    end
+
+    test "a screen takes an explicit nil, and refuses a non-list" do
+      assert {:ok, %{candidates: []}} =
+               TrackExperiment.create_experiment(%{
+                 slug: "s1",
+                 title: "t",
+                 kind: "screen",
+                 candidates: nil
+               })
+
+      assert {:error, {:invalid_candidates, _}} =
+               TrackExperiment.create_experiment(%{
+                 slug: "s2",
+                 title: "t",
+                 kind: "screen",
+                 candidates: %{label: "A/B"}
+               })
+    end
+
+    test "add_candidate takes registration fields only" do
+      {:ok, exp} = TrackExperiment.create_experiment(%{slug: "s", title: "t", kind: "screen"})
+
+      assert {:error, cs} = TrackExperiment.add_candidate(exp, %{label: "A/B", verdict: "passed"})
+      assert errors_on(cs).verdict
+      assert {:ok, %{verdict: "pending"}} = TrackExperiment.add_candidate(exp, %{label: "A/B"})
+    end
+  end
+
   describe "import with candidates" do
     test "a finished screen imports already concluded, with its candidates and luck count" do
       {:ok, exp} =

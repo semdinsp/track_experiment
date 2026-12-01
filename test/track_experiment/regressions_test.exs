@@ -741,6 +741,46 @@ defmodule TrackExperiment.RegressionsTest do
                TrackExperiment.preview_attrs(%{attrs | kind: "nope"}, @opts)
     end
 
+    test "preview_attrs counts a screen's candidates and rejects bad ones" do
+      attrs = %{
+        slug: "screen-dry-run",
+        title: "t",
+        kind: "screen",
+        candidates: [%{label: "ORLY/AZO", symbols: ["ORLY", "AZO"]}, %{label: "PLD/PSA"}]
+      }
+
+      assert {:ok, report} = TrackExperiment.preview_attrs(attrs, @opts)
+      assert %{candidates: 2, pending: 2} = report.screen
+      refute report.ready
+      assert TrackExperiment.get_experiment("screen-dry-run") == nil
+
+      # The same errors create_experiment/2 returns, so a caller handles one shape.
+      assert {:error, cs} =
+               TrackExperiment.preview_attrs(
+                 %{attrs | candidates: attrs.candidates ++ [%{label: "PLD/PSA"}]},
+                 @opts
+               )
+
+      assert "is already a candidate in this experiment" in errors_on(cs).label
+
+      assert {:error, %Ecto.Changeset{}} =
+               TrackExperiment.preview_attrs(%{attrs | candidates: [%{symbols: ["X"]}]}, @opts)
+
+      assert {:error, cs} =
+               TrackExperiment.preview_attrs(
+                 %{attrs | candidates: [%{label: "A/B", verdict: "passed"}]},
+                 @opts
+               )
+
+      assert errors_on(cs).verdict
+
+      assert {:error, {:candidates_only_for_screens, "paired_ab"}} =
+               TrackExperiment.preview_attrs(%{attrs | kind: "paired_ab"}, @opts)
+
+      assert {:ok, %{screen: %{candidates: 0}}} =
+               TrackExperiment.preview_attrs(%{attrs | candidates: nil}, @opts)
+    end
+
     test "start refuses a spec the adapter can't read out" do
       {exp, _, _} = draft(%{analysis_spec: %{min_sessions: 5, metric: "sharpe"}})
 
