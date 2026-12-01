@@ -491,10 +491,13 @@ defmodule TrackExperimentTest do
       assert snap.report["screen"]["pending"] == 2
     end
 
-    test "an invalid or duplicate candidate writes nothing" do
+    test "an invalid, duplicate or pre-judged candidate writes nothing" do
       for candidates <- [
             [%{label: "A/B"}, %{symbols: ["C"]}],
-            [%{label: "A/B"}, %{label: "A/B"}]
+            [%{label: "A/B"}, %{label: "A/B"}],
+            [%{label: "A/B", verdict: "passed"}],
+            [%{label: "A/B", results: %{screen: %{passed: true}}}],
+            [%{label: "A/B", strategy_version_id: uuid()}]
           ] do
         assert {:error, %Ecto.Changeset{}} =
                  TrackExperiment.create_experiment(%{
@@ -506,6 +509,52 @@ defmodule TrackExperimentTest do
 
         assert TrackExperiment.get_experiment("bad-screen") == nil
       end
+    end
+  end
+
+  describe "candidates outside a screen" do
+    test "create_experiment and add_candidate refuse them on other kinds" do
+      assert {:error, {:candidates_only_for_screens, "observational"}} =
+               TrackExperiment.create_experiment(%{
+                 slug: "obs",
+                 title: "t",
+                 kind: "observational",
+                 candidates: [%{label: "A/B"}]
+               })
+
+      assert TrackExperiment.get_experiment("obs") == nil
+
+      {:ok, exp} =
+        TrackExperiment.create_experiment(%{slug: "obs", title: "t", kind: "observational"})
+
+      assert {:error, {:candidates_only_for_screens, "observational"}} =
+               TrackExperiment.add_candidate(exp, %{label: "A/B"})
+    end
+
+    test "a screen takes an explicit nil, and refuses a non-list" do
+      assert {:ok, %{candidates: []}} =
+               TrackExperiment.create_experiment(%{
+                 slug: "s1",
+                 title: "t",
+                 kind: "screen",
+                 candidates: nil
+               })
+
+      assert {:error, {:invalid_candidates, _}} =
+               TrackExperiment.create_experiment(%{
+                 slug: "s2",
+                 title: "t",
+                 kind: "screen",
+                 candidates: %{label: "A/B"}
+               })
+    end
+
+    test "add_candidate takes registration fields only" do
+      {:ok, exp} = TrackExperiment.create_experiment(%{slug: "s", title: "t", kind: "screen"})
+
+      assert {:error, cs} = TrackExperiment.add_candidate(exp, %{label: "A/B", verdict: "passed"})
+      assert errors_on(cs).verdict
+      assert {:ok, %{verdict: "pending"}} = TrackExperiment.add_candidate(exp, %{label: "A/B"})
     end
   end
 

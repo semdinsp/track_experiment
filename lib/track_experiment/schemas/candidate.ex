@@ -23,6 +23,7 @@ defmodule TrackExperiment.Schemas.Candidate do
   @timestamps_opts [type: :utc_datetime_usec]
 
   @verdicts ~w(pending passed failed)
+  @recorded ~w(results verdict strategy_version_id)
 
   schema "experiment_candidates" do
     belongs_to :experiment, Experiment
@@ -59,6 +60,33 @@ defmodule TrackExperiment.Schemas.Candidate do
       message: "is already a candidate in this experiment"
     )
   end
+
+  @doc """
+  Changeset for registering a candidate on a live screen
+  (`create_experiment/2`, `add_candidate/3`). Results, the verdict and
+  the resulting version are evidence: they're recorded with
+  `record_candidate_result/5` once the screen runs (or loaded by
+  `import_experiment/1`), so they're rejected here, not silently dropped.
+  """
+  def register_changeset(candidate \\ %__MODULE__{}, attrs) do
+    attrs = Map.new(attrs, fn {k, v} -> {to_string(k), v} end)
+
+    Enum.reduce(@recorded, changeset(candidate, Map.drop(attrs, @recorded)), fn key, cs ->
+      if recorded?(key, attrs[key]),
+        do:
+          add_error(
+            cs,
+            String.to_existing_atom(key),
+            "is recorded with record_candidate_result/5, not when the candidate is registered"
+          ),
+        else: cs
+    end)
+  end
+
+  defp recorded?(_key, nil), do: false
+  defp recorded?("verdict", "pending"), do: false
+  defp recorded?("results", results) when results == %{}, do: false
+  defp recorded?(_key, _value), do: true
 
   defp nil_to_default(cs, field, default) do
     if get_field(cs, field) == nil, do: put_change(cs, field, default), else: cs

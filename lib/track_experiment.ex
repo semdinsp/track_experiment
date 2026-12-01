@@ -387,10 +387,12 @@ defmodule TrackExperiment do
   @doc """
   Create a draft. `attrs` may include `:arms` (list of arm attrs),
   `:tags` (list of names) and, for a screen, `:candidates` (list of
-  candidate attrs, as `add_candidate/3` takes them). A treatment names
-  its control by label with `:control` (or `"control"`); the label must
-  be an arm of role `control` in the same list. Everything is written in
-  one transaction: an invalid arm or candidate writes nothing.
+  candidate attrs, as `add_candidate/3` takes them: no results or
+  verdict yet). A treatment names its control by label with `:control`
+  (or `"control"`); the label must be an arm of role `control` in the
+  same list. Everything is written in one transaction: an invalid arm or
+  candidate writes nothing. Candidates on any other kind are refused with
+  `{:error, {:candidates_only_for_screens, kind}}`.
   """
   def create_experiment(attrs, opts \\ []) do
     attrs = normalize(attrs)
@@ -398,14 +400,28 @@ defmodule TrackExperiment do
     {tags, attrs} = Map.pop(attrs, "tags", [])
     {candidates, attrs} = Map.pop(attrs, "candidates", [])
 
-    Multi.new()
-    |> Multi.insert(:experiment, Experiment.create_changeset(attrs))
-    |> insert_arms(arms)
-    |> insert_candidates(candidates)
-    |> put_tags_step(tags)
-    |> event_step("created", opts)
-    |> transact(opts)
+    with :ok <- check_candidates(attrs["kind"], candidates) do
+      Multi.new()
+      |> Multi.insert(:experiment, Experiment.create_changeset(attrs))
+      |> insert_arms(arms)
+      |> insert_candidates(candidates, &Candidate.register_changeset/2)
+      |> put_tags_step(tags)
+      |> event_step("created", opts)
+      |> transact(opts)
+    end
   end
+
+  # Candidates only mean something on a screen (Analysis ignores them on
+  # every other kind), so refuse them rather than store rows nothing reads.
+  defp check_candidates(_kind, empty) when empty in [nil, []], do: :ok
+
+  defp check_candidates("screen", candidates) do
+    if is_list(candidates) and Enum.all?(candidates, &is_map/1),
+      do: :ok,
+      else: {:error, {:invalid_candidates, "must be a list of maps"}}
+  end
+
+  defp check_candidates(kind, _candidates), do: {:error, {:candidates_only_for_screens, kind}}
 
   @doc """
   Record a past experiment as it was: any status (usually `concluded`),
@@ -424,29 +440,34 @@ defmodule TrackExperiment do
     Multi.new()
     |> Multi.insert(:experiment, Experiment.import_changeset(attrs))
     |> insert_arms(arms)
-    |> insert_candidates(candidates)
+    |> insert_candidates(candidates, &Candidate.changeset/2)
     |> put_tags_step(tags)
     |> event_step("imported", opts, Map.get(attrs, "source_ref"))
     |> transact(opts)
   end
 
   # Candidates written with the experiment: a draft's initial list
-  # (create_experiment/2), or an imported screen's, so a finished screen
-  # can be loaded already concluded (add_candidate/3 and
-  # record_candidate_result/5 refuse ended experiments by design).
-  defp insert_candidates(multi, candidates) do
+  # (create_experiment/2, registration only), or an imported screen's
+  # with its results, so a finished screen can be loaded already
+  # concluded (add_candidate/3 and record_candidate_result/5 refuse ended
+  # experiments by design).
+  defp insert_candidates(multi, candidates, changeset) do
     (candidates || [])
-    |> Enum.map(&normalize/1)
+    |> Enum.map(&candidate_attrs/1)
     |> Enum.with_index()
     |> Enum.reduce(multi, fn {attrs, i}, m ->
       Multi.run(m, {:candidate, i}, fn repo, %{experiment: exp} ->
-        attrs = Map.update(attrs, "results", %{}, &stringify_results/1)
-
         %Candidate{experiment_id: exp.id}
-        |> Candidate.changeset(attrs)
+        |> changeset.(attrs)
         |> repo.insert()
       end)
     end)
+  end
+
+  # One preparation for every path that builds a candidate, so a preview
+  # can't drift from what create or import stores.
+  defp candidate_attrs(raw) do
+    raw |> normalize() |> Map.update("results", %{}, &stringify_results/1)
   end
 
   # Window results arrive with atom or string keys; store them as JSON
@@ -775,15 +796,17 @@ defmodule TrackExperiment do
   as `create_experiment/2`'s attrs (arms with `control:` labels). Writes
   nothing, so it's safe on a live node, e.g. to check a proposed
   experiment or a parity readout before asking to create it. A screen's
-  `candidates` are validated and counted as `create_experiment/2` would
-  store them. Returns `{:error, changeset | reason}` on invalid attrs.
+  `candidates` are checked and counted as `create_experiment/2` would
+  store them, with the same errors. Returns `{:error, changeset | reason}`
+  on invalid attrs.
   """
   def preview_attrs(attrs, opts \\ []) do
     attrs = normalize(attrs)
     {arms, attrs} = Map.pop(attrs, "arms", [])
     {candidates, attrs} = Map.pop(attrs, "candidates", [])
 
-    with {:ok, exp} <- Ecto.Changeset.apply_action(Experiment.create_changeset(attrs), :validate),
+    with :ok <- check_candidates(attrs["kind"], candidates),
+         {:ok, exp} <- Ecto.Changeset.apply_action(Experiment.create_changeset(attrs), :validate),
          {:ok, arms} <- unsaved_arms(arms),
          {:ok, candidates} <- unsaved_candidates(candidates) do
       # A throwaway id: nothing is stored, but queries such as the
@@ -792,22 +815,23 @@ defmodule TrackExperiment do
     end
   end
 
-  # The same checks insert_candidates/2 gets from the changeset and the
-  # unique (experiment, label) index, without writing.
+  # The checks create_experiment/2 gets from the registration changeset
+  # and the unique (experiment, label) index, without writing; a
+  # duplicate label gets the index's changeset error.
   defp unsaved_candidates(candidates) do
     (candidates || [])
-    |> Enum.map(&normalize/1)
+    |> Enum.map(&candidate_attrs/1)
     |> Enum.reduce_while({:ok, [], MapSet.new()}, fn attrs, {:ok, acc, seen} ->
-      attrs = Map.update(attrs, "results", %{}, &stringify_results/1)
+      cs = Candidate.register_changeset(attrs)
 
-      case Ecto.Changeset.apply_action(Candidate.changeset(attrs), :validate) do
-        {:error, cs} ->
-          {:halt, {:error, cs}}
+      cs =
+        if MapSet.member?(seen, Ecto.Changeset.get_field(cs, :label)),
+          do: Ecto.Changeset.add_error(cs, :label, "is already a candidate in this experiment"),
+          else: cs
 
-        {:ok, cand} ->
-          if MapSet.member?(seen, cand.label),
-            do: {:halt, {:error, {:duplicate_candidate_label, cand.label}}},
-            else: {:cont, {:ok, [cand | acc], MapSet.put(seen, cand.label)}}
+      case Ecto.Changeset.apply_action(cs, :validate) do
+        {:error, cs} -> {:halt, {:error, cs}}
+        {:ok, cand} -> {:cont, {:ok, [cand | acc], MapSet.put(seen, cand.label)}}
       end
     end)
     |> case do
@@ -1089,16 +1113,22 @@ defmodule TrackExperiment do
 
   @doc """
   Add a candidate (symbol/pair/set/pool) to a screen experiment. Allowed
-  until the experiment ends.
+  until the experiment ends. Only registration fields are taken: results
+  and the verdict come from `record_candidate_result/5`. Any other kind
+  returns `{:error, {:candidates_only_for_screens, kind}}`.
   """
   def add_candidate(%Experiment{} = exp, attrs, opts \\ []) do
     Multi.new()
     |> Multi.run(:fresh, fn repo, _ ->
-      lock_status(repo, exp.id, ["draft", "running", "ready"])
+      with {:ok, fresh} <- lock_status(repo, exp.id, ["draft", "running", "ready"]) do
+        if fresh.kind == "screen",
+          do: {:ok, fresh},
+          else: {:error, {:candidates_only_for_screens, fresh.kind}}
+      end
     end)
     |> Multi.insert(
       :candidate,
-      Candidate.changeset(%Candidate{experiment_id: exp.id}, normalize(attrs))
+      Candidate.register_changeset(%Candidate{experiment_id: exp.id}, candidate_attrs(attrs))
     )
     |> repo(opts).transaction()
     |> unwrap(:candidate)
