@@ -385,19 +385,23 @@ defmodule TrackExperiment do
   # ── writing: drafts ────────────────────────────────────────────────
 
   @doc """
-  Create a draft. `attrs` may include `:arms` (list of arm attrs) and
-  `:tags` (list of names). A treatment names its control by label with
-  `:control` (or `"control"`); the label must be an arm of role
-  `control` in the same list.
+  Create a draft. `attrs` may include `:arms` (list of arm attrs),
+  `:tags` (list of names) and, for a screen, `:candidates` (list of
+  candidate attrs, as `add_candidate/3` takes them). A treatment names
+  its control by label with `:control` (or `"control"`); the label must
+  be an arm of role `control` in the same list. Everything is written in
+  one transaction: an invalid arm or candidate writes nothing.
   """
   def create_experiment(attrs, opts \\ []) do
     attrs = normalize(attrs)
     {arms, attrs} = Map.pop(attrs, "arms", [])
     {tags, attrs} = Map.pop(attrs, "tags", [])
+    {candidates, attrs} = Map.pop(attrs, "candidates", [])
 
     Multi.new()
     |> Multi.insert(:experiment, Experiment.create_changeset(attrs))
     |> insert_arms(arms)
+    |> insert_candidates(candidates)
     |> put_tags_step(tags)
     |> event_step("created", opts)
     |> transact(opts)
@@ -426,8 +430,9 @@ defmodule TrackExperiment do
     |> transact(opts)
   end
 
-  # Candidates of an imported screen, written with the experiment so a
-  # finished screen can be loaded already concluded (add_candidate/3 and
+  # Candidates written with the experiment: a draft's initial list
+  # (create_experiment/2), or an imported screen's, so a finished screen
+  # can be loaded already concluded (add_candidate/3 and
   # record_candidate_result/5 refuse ended experiments by design).
   defp insert_candidates(multi, candidates) do
     (candidates || [])
@@ -769,18 +774,45 @@ defmodule TrackExperiment do
   The readout for experiment attrs that are **not** stored — same shape
   as `create_experiment/2`'s attrs (arms with `control:` labels). Writes
   nothing, so it's safe on a live node, e.g. to check a proposed
-  experiment or a parity readout before asking to create it. Returns
-  `{:error, changeset | reason}` on invalid attrs.
+  experiment or a parity readout before asking to create it. A screen's
+  `candidates` are validated and counted as `create_experiment/2` would
+  store them. Returns `{:error, changeset | reason}` on invalid attrs.
   """
   def preview_attrs(attrs, opts \\ []) do
     attrs = normalize(attrs)
     {arms, attrs} = Map.pop(attrs, "arms", [])
+    {candidates, attrs} = Map.pop(attrs, "candidates", [])
 
     with {:ok, exp} <- Ecto.Changeset.apply_action(Experiment.create_changeset(attrs), :validate),
-         {:ok, arms} <- unsaved_arms(arms) do
+         {:ok, arms} <- unsaved_arms(arms),
+         {:ok, candidates} <- unsaved_candidates(candidates) do
       # A throwaway id: nothing is stored, but queries such as the
       # role-conflict check need a non-nil id to exclude "this" experiment.
-      build_report(%{exp | id: Ecto.UUID.generate(), arms: arms, candidates: []}, opts)
+      build_report(%{exp | id: Ecto.UUID.generate(), arms: arms, candidates: candidates}, opts)
+    end
+  end
+
+  # The same checks insert_candidates/2 gets from the changeset and the
+  # unique (experiment, label) index, without writing.
+  defp unsaved_candidates(candidates) do
+    (candidates || [])
+    |> Enum.map(&normalize/1)
+    |> Enum.reduce_while({:ok, [], MapSet.new()}, fn attrs, {:ok, acc, seen} ->
+      attrs = Map.update(attrs, "results", %{}, &stringify_results/1)
+
+      case Ecto.Changeset.apply_action(Candidate.changeset(attrs), :validate) do
+        {:error, cs} ->
+          {:halt, {:error, cs}}
+
+        {:ok, cand} ->
+          if MapSet.member?(seen, cand.label),
+            do: {:halt, {:error, {:duplicate_candidate_label, cand.label}}},
+            else: {:cont, {:ok, [cand | acc], MapSet.put(seen, cand.label)}}
+      end
+    end)
+    |> case do
+      {:ok, cands, _} -> {:ok, Enum.reverse(cands)}
+      err -> err
     end
   end
 

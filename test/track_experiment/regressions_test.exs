@@ -741,6 +741,29 @@ defmodule TrackExperiment.RegressionsTest do
                TrackExperiment.preview_attrs(%{attrs | kind: "nope"}, @opts)
     end
 
+    test "preview_attrs counts a screen's candidates and rejects bad ones" do
+      attrs = %{
+        slug: "screen-dry-run",
+        title: "t",
+        kind: "screen",
+        candidates: [%{label: "ORLY/AZO", symbols: ["ORLY", "AZO"]}, %{label: "PLD/PSA"}]
+      }
+
+      assert {:ok, report} = TrackExperiment.preview_attrs(attrs, @opts)
+      assert %{candidates: 2, pending: 2} = report.screen
+      refute report.ready
+      assert TrackExperiment.get_experiment("screen-dry-run") == nil
+
+      assert {:error, {:duplicate_candidate_label, "PLD/PSA"}} =
+               TrackExperiment.preview_attrs(
+                 %{attrs | candidates: attrs.candidates ++ [%{label: "PLD/PSA"}]},
+                 @opts
+               )
+
+      assert {:error, %Ecto.Changeset{}} =
+               TrackExperiment.preview_attrs(%{attrs | candidates: [%{symbols: ["X"]}]}, @opts)
+    end
+
     test "start refuses a spec the adapter can't read out" do
       {exp, _, _} = draft(%{analysis_spec: %{min_sessions: 5, metric: "sharpe"}})
 

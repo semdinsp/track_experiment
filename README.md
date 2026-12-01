@@ -388,7 +388,7 @@ web layer compiles only when the host has `phoenix_live_view`.
 ## API overview
 
 ```elixir
-TrackExperiment.create_experiment(attrs)          # draft; attrs may include arms: [...] (control: "A" by label) and tags: [...]
+TrackExperiment.create_experiment(attrs)          # draft; attrs may include arms: [...] (control: "A" by label), tags: [...] and, for a screen, candidates: [...]
 TrackExperiment.update_experiment(exp, attrs)     # locked fields rejected after start
 TrackExperiment.add_arm(exp, attrs) / remove_arm(exp, arm)   # drafts only
 TrackExperiment.start(exp, actor: "claude")

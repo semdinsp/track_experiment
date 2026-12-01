@@ -467,6 +467,48 @@ defmodule TrackExperimentTest do
     end
   end
 
+  describe "create with candidates" do
+    test "a screen's candidates are stored with the draft" do
+      {:ok, exp} =
+        TrackExperiment.create_experiment(%{
+          slug: "new-pairs-xxvi-2026-11-30",
+          title: "New pairs XXVI",
+          kind: "screen",
+          candidates: [
+            %{label: "ORLY/AZO", symbols: ["ORLY", "AZO"], group: "consumer"},
+            %{"label" => "PLD/PSA", "symbols" => ["PLD", "PSA"], "group" => "reit"}
+          ]
+        })
+
+      assert exp.status == "draft"
+      assert exp.candidates |> Enum.map(& &1.label) |> Enum.sort() == ["ORLY/AZO", "PLD/PSA"]
+      assert Enum.all?(exp.candidates, &(&1.verdict == "pending"))
+
+      # They count once the screen runs: two pending candidates, not zero.
+      {:ok, exp} = TrackExperiment.start(exp)
+      {:ok, snap} = TrackExperiment.snapshot(exp, @opts)
+      assert snap.report["screen"]["candidates"] == 2
+      assert snap.report["screen"]["pending"] == 2
+    end
+
+    test "an invalid or duplicate candidate writes nothing" do
+      for candidates <- [
+            [%{label: "A/B"}, %{symbols: ["C"]}],
+            [%{label: "A/B"}, %{label: "A/B"}]
+          ] do
+        assert {:error, %Ecto.Changeset{}} =
+                 TrackExperiment.create_experiment(%{
+                   slug: "bad-screen",
+                   title: "t",
+                   kind: "screen",
+                   candidates: candidates
+                 })
+
+        assert TrackExperiment.get_experiment("bad-screen") == nil
+      end
+    end
+  end
+
   describe "import with candidates" do
     test "a finished screen imports already concluded, with its candidates and luck count" do
       {:ok, exp} =
